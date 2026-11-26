@@ -2240,3 +2240,175 @@ def test_ani2x_aev_species_shared(tmp_path):
 
     with pytest.raises(ValueError, match="same AEV species"):
         ANI2xEMLE(emle_model=filename, device=torch.device("cpu"))
+
+
+def _padded_qm_batch():
+    """
+    A batch of the test molecule and a zero-padded fragment of it.
+    """
+    z = numpy.load("tests/input/atomic_numbers.npy")
+    xyz = numpy.load("tests/input/xyz_qm.npy")
+    atomic_numbers = torch.tensor(numpy.stack([z, z]), dtype=torch.int64)
+    atomic_numbers[1, 15:] = 0
+    xyz_qm = torch.tensor(numpy.stack([xyz, xyz]), dtype=torch.float64)
+    xyz_qm[1, 15:] = 0.0
+    return atomic_numbers, xyz_qm
+
+
+def test_isotropic_polarizabilities_thole():
+    """
+    Check that the isotropic atomic polarizabilities agree with those used
+    by the Thole loss during training, including for a zero-padded batch.
+    """
+    from emle.train._loss import TholeLoss
+
+    atomic_numbers, xyz_qm = _padded_qm_batch()
+    mask = atomic_numbers > 0
+    base = EMLE(device=torch.device("cpu"), dtype=torch.float64)._emle_base
+    _, _, _, A_thole = base(atomic_numbers, xyz_qm, torch.zeros(2, dtype=torch.float64))
+
+    alpha = base.get_isotropic_polarizabilities_thole(A_thole, mask)
+    alpha_ref = TholeLoss._get_alpha_atomic(A_thole, mask)
+    assert alpha.shape == atomic_numbers.shape
+    assert torch.allclose(alpha, alpha_ref, rtol=1e-12, atol=1e-12)
+    assert torch.all(alpha[mask] > 0)
+    assert torch.all(alpha[~mask] == 0)
+
+    # The zeros of the padded atoms don't give non-finite gradients in an
+    # expression that is singular at zero.
+    A_thole_grad = A_thole.detach().requires_grad_()
+    alpha_grad = base.get_isotropic_polarizabilities_thole(A_thole_grad, mask)
+    (grad,) = torch.autograd.grad((alpha_grad ** (1.0 / 7.0)).sum(), A_thole_grad)
+    assert torch.all(torch.isfinite(grad))
+
+def _lj_system(_dtype=torch.float64):
+    """
+    The test system with Lennard-Jones parameters for the MM atoms, in
+    Angstrom and Hartree. Sites with a negative charge are given parameters
+    similar to those of a water oxygen, the others have no Lennard-Jones
+    interaction.
+    """
+    atomic_numbers = torch.tensor(
+        numpy.load("tests/input/atomic_numbers.npy"), dtype=torch.int64
+    )
+    q = numpy.load("tests/input/charges_mm.npy")
+    charges_mm = torch.tensor(q, dtype=_dtype)
+    xyz_qm = torch.tensor(numpy.load("tests/input/xyz_qm.npy"), dtype=_dtype)
+    xyz_mm = torch.tensor(numpy.load("tests/input/xyz_mm.npy"), dtype=_dtype)
+
+    rng = numpy.random.default_rng(42)
+    sigma = numpy.where(q < 0, rng.choice([3.0, 3.15, 3.3], len(q)), 1.0)
+    epsilon = numpy.where(q < 0, rng.choice([2.0e-4, 2.5e-4, 3.0e-4], len(q)), 0.0)
+    sigma_mm = torch.tensor(sigma, dtype=_dtype)
+    epsilon_mm = torch.tensor(epsilon, dtype=_dtype)
+
+    return atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm
+
+
+@pytest.mark.parametrize("alpha_mode", ["fixed", "flexible"])
+def test_emle_dispersion_model_energy(alpha_mode, dispersion_model):
+    """
+    Check that dispersion parameters in the model file change neither the
+    energies nor the gradients, and that a model without them has the same
+    parameters and buffers as before.
+    """
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm = _lj_system()[:4]
+    xyz_qm.requires_grad_(True)
+    xyz_mm.requires_grad_(True)
+
+    kwargs = dict(alpha_mode=alpha_mode, device=torch.device("cpu"))
+    kwargs["dtype"] = torch.float64
+    reference = EMLE(**kwargs)
+    model = EMLE(model=dispersion_model[0], **kwargs)
+
+    def run(m):
+        energy = m(atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+        return (energy,) + torch.autograd.grad(energy.sum(), (xyz_qm, xyz_mm))
+
+    expected = run(reference)
+    assert expected[0].shape == (2, 1)
+    for a, b in zip(run(model), expected):
+        assert torch.equal(a, b)
+
+    # The dispersion parameters are the only difference between the models.
+    names = [
+        "c6_Z",
+        "ref_values_c6",
+        "ref_values_sigma_scale",
+        "_ref_mean_c6",
+        "_c_c6",
+        "_ref_mean_sigma_scale",
+        "_c_sigma_scale",
+    ]
+    keys = set(reference.state_dict().keys())
+    assert not any("c6" in k or "sigma_scale" in k for k in keys)
+    assert set(model.state_dict().keys()) - keys == {"_emle_base." + n for n in names}
+    assert len(list(model.parameters())) == len(list(reference.parameters())) + 3
+
+
+def test_emle_dispersion_parameters(dispersion_model):
+    """
+    Check the dispersion parameters predicted by the base model against
+    separate GPR evaluations, for a zero-padded batch.
+    """
+    atomic_numbers, xyz_qm = _padded_qm_batch()
+    mask = atomic_numbers > 0
+    q_total = torch.zeros(2, dtype=torch.float64)
+
+    kwargs = dict(device=torch.device("cpu"), dtype=torch.float64)
+    base = EMLE(model=dispersion_model[0], **kwargs)._emle_base
+
+    c6, sigma_scale = base.get_dispersion_parameters(atomic_numbers, xyz_qm)
+    assert c6.shape == atomic_numbers.shape
+    assert sigma_scale.shape == atomic_numbers.shape
+
+    # Evaluate the two GPR models one at a time.
+    species_id = base._species_map[atomic_numbers]
+    aev = base._emle_aev_computer(species_id, xyz_qm)
+    gpr_c6 = base._gpr(aev, base._ref_mean_c6, base._c_c6, species_id)
+    gpr_sigma_scale = base._gpr(
+        aev, base._ref_mean_sigma_scale, base._c_sigma_scale, species_id
+    )
+    c6_ref = base.c6_Z[species_id] * gpr_c6**2 * mask
+    assert torch.allclose(c6, c6_ref, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(sigma_scale, gpr_sigma_scale * mask, rtol=1e-12, atol=1e-12)
+    assert torch.all(c6[mask] > 0)
+    assert torch.all(c6[~mask] == 0)
+    assert torch.all(sigma_scale[~mask] == 0)
+    assert not torch.allclose(sigma_scale[mask], torch.ones_like(sigma_scale[mask]))
+
+    # The parameters are also available together with the other properties.
+    expected = base(atomic_numbers, xyz_qm, q_total)
+    result = base._forward(atomic_numbers, xyz_qm, q_total, True)
+    for a, b in zip(result, expected + (c6, sigma_scale)):
+        assert torch.allclose(a, b, rtol=1e-12, atol=1e-12)
+    assert base._forward(atomic_numbers, xyz_qm, q_total, False)[4] is None
+
+    # The parameters are differentiable with respect to the model parameters,
+    # and the zeros of the padded atoms don't give non-finite gradients in an
+    # expression that is singular at zero.
+    ratio = c6 / sigma_scale**6
+    grads = torch.autograd.grad(
+        ratio[mask].sum(), (base.c6_Z, base._c_c6, base._c_sigma_scale)
+    )
+    assert all(torch.isfinite(g).all() and g.abs().sum() > 0 for g in grads)
+
+    # Without reference values the radius scaling factors are exactly one.
+    base = EMLE(model=dispersion_model[1], **kwargs)._emle_base
+    c6_no_scale, sigma_scale = base.get_dispersion_parameters(atomic_numbers, xyz_qm)
+    assert torch.allclose(c6_no_scale, c6, rtol=1e-12, atol=1e-12)
+    assert torch.equal(sigma_scale, mask.to(torch.float64))
+
+
+def test_emle_dispersion_model_composite(
+    dispersion_model, atomic_numbers, charges_mm, xyz_qm, xyz_mm
+):
+    """
+    Check that a composite model can use a model file with dispersion
+    parameters and be converted to TorchScript.
+    """
+    reference = ANI2xEMLE()(atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    composite = torch.jit.script(ANI2xEMLE(emle_model=dispersion_model[0]))
+    assert torch.allclose(
+        composite(atomic_numbers, charges_mm, xyz_qm, xyz_mm), reference
+    )

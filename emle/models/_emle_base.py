@@ -50,7 +50,11 @@ class EMLEBase(_torch.nn.Module):
         ----------
 
         params: dict
-            EMLE model parameters.
+            EMLE model parameters. The optional entries 'c6_Z' and
+            'ref_values_c6' add the prediction of the dispersion parameters
+            returned by 'get_dispersion_parameters'. A further optional entry,
+            'ref_values_sigma_scale', holds the reference values of the atomic
+            radius scaling factors, which are one when it is absent.
 
         n_ref: torch.Tensor
             number of GPR references for each element in species list
@@ -235,6 +239,51 @@ class EMLEBase(_torch.nn.Module):
         self.register_buffer("_c_sqrtk", c_sqrtk)
         self.register_buffer("_ref_mask", ref_mask)
 
+        # Validate the optional parameters of the dispersion model.
+        c6_Z = params.get("c6_Z")
+        ref_values_c6 = params.get("ref_values_c6")
+        ref_values_sigma_scale = params.get("ref_values_sigma_scale")
+        if (c6_Z is None) != (ref_values_c6 is None):
+            raise ValueError(
+                "'params' must contain both 'c6_Z' and 'ref_values_c6', or neither"
+            )
+        if c6_Z is None and ref_values_sigma_scale is not None:
+            raise ValueError(
+                "'ref_values_sigma_scale' requires 'c6_Z' and 'ref_values_c6' "
+                "in 'params'"
+            )
+
+        if c6_Z is not None:
+            # Without reference values the radius scaling factors are one.
+            if ref_values_sigma_scale is None:
+                ref_values_sigma_scale = _torch.ones_like(ref_values_c6)
+
+            self.c6_Z = _torch.nn.Parameter(c6_Z)
+            self.ref_values_c6 = _torch.nn.Parameter(ref_values_c6)
+            self.ref_values_sigma_scale = _torch.nn.Parameter(ref_values_sigma_scale)
+
+            # Calculate GPR coefficients for the XDM moments (c6) and the
+            # atomic radius scaling factors (sigma_scale).
+            ref_mean_c6, c_c6 = self._get_c(n_ref, self.ref_values_c6, Kinv)
+            ref_mean_sigma_scale, c_sigma_scale = self._get_c(
+                n_ref, self.ref_values_sigma_scale, Kinv
+            )
+        else:
+            # Models without dispersion parameters keep the same parameters
+            # and buffers as before.
+            self.register_parameter("c6_Z", None)
+            self.register_parameter("ref_values_c6", None)
+            self.register_parameter("ref_values_sigma_scale", None)
+            ref_mean_c6 = None
+            c_c6 = None
+            ref_mean_sigma_scale = None
+            c_sigma_scale = None
+
+        self.register_buffer("_ref_mean_c6", ref_mean_c6)
+        self.register_buffer("_c_c6", c_c6)
+        self.register_buffer("_ref_mean_sigma_scale", ref_mean_sigma_scale)
+        self.register_buffer("_c_sigma_scale", c_sigma_scale)
+
     def to(self, *args, **kwargs):
         """
         Performs Tensor dtype and/or device conversion on the model.
@@ -253,6 +302,12 @@ class EMLEBase(_torch.nn.Module):
         self._c_sqrtk = self._c_sqrtk.to(*args, **kwargs)
         self._ref_mask = self._ref_mask.to(*args, **kwargs)
         self.k_Z = _torch.nn.Parameter(self.k_Z.to(*args, **kwargs))
+        if self.c6_Z is not None:
+            self.c6_Z = _torch.nn.Parameter(self.c6_Z.to(*args, **kwargs))
+            self._ref_mean_c6 = self._ref_mean_c6.to(*args, **kwargs)
+            self._c_c6 = self._c_c6.to(*args, **kwargs)
+            self._ref_mean_sigma_scale = self._ref_mean_sigma_scale.to(*args, **kwargs)
+            self._c_sigma_scale = self._c_sigma_scale.to(*args, **kwargs)
 
         # Check for a device type in args and update the device attribute.
         for arg in args:
@@ -280,6 +335,12 @@ class EMLEBase(_torch.nn.Module):
         self._c_sqrtk = self._c_sqrtk.cuda(**kwargs)
         self._ref_mask = self._ref_mask.cuda(**kwargs)
         self.k_Z = _torch.nn.Parameter(self.k_Z.cuda(**kwargs))
+        if self.c6_Z is not None:
+            self.c6_Z = _torch.nn.Parameter(self.c6_Z.cuda(**kwargs))
+            self._ref_mean_c6 = self._ref_mean_c6.cuda(**kwargs)
+            self._c_c6 = self._c_c6.cuda(**kwargs)
+            self._ref_mean_sigma_scale = self._ref_mean_sigma_scale.cuda(**kwargs)
+            self._c_sigma_scale = self._c_sigma_scale.cuda(**kwargs)
 
         # Update the device attribute.
         self._device = self._species_map.device
@@ -304,6 +365,12 @@ class EMLEBase(_torch.nn.Module):
         self._c_sqrtk = self._c_sqrtk.cpu(**kwargs)
         self._ref_mask = self._ref_mask.cpu(**kwargs)
         self.k_Z = _torch.nn.Parameter(self.k_Z.cpu(**kwargs))
+        if self.c6_Z is not None:
+            self.c6_Z = _torch.nn.Parameter(self.c6_Z.cpu(**kwargs))
+            self._ref_mean_c6 = self._ref_mean_c6.cpu(**kwargs)
+            self._c_c6 = self._c_c6.cpu(**kwargs)
+            self._ref_mean_sigma_scale = self._ref_mean_sigma_scale.cpu(**kwargs)
+            self._c_sigma_scale = self._c_sigma_scale.cpu(**kwargs)
 
         # Update the device attribute.
         self._device = self._species_map.device
@@ -326,6 +393,12 @@ class EMLEBase(_torch.nn.Module):
         self._c_sqrtk = self._c_sqrtk.double()
         self._ref_mask = self._ref_mask.double()
         self.k_Z = _torch.nn.Parameter(self.k_Z.double())
+        if self.c6_Z is not None:
+            self.c6_Z = _torch.nn.Parameter(self.c6_Z.double())
+            self._ref_mean_c6 = self._ref_mean_c6.double()
+            self._c_c6 = self._c_c6.double()
+            self._ref_mean_sigma_scale = self._ref_mean_sigma_scale.double()
+            self._c_sigma_scale = self._c_sigma_scale.double()
         return self
 
     def float(self):
@@ -344,6 +417,12 @@ class EMLEBase(_torch.nn.Module):
         self._c_sqrtk = self._c_sqrtk.float()
         self._ref_mask = self._ref_mask.float()
         self.k_Z = _torch.nn.Parameter(self.k_Z.float())
+        if self.c6_Z is not None:
+            self.c6_Z = _torch.nn.Parameter(self.c6_Z.float())
+            self._ref_mean_c6 = self._ref_mean_c6.float()
+            self._c_c6 = self._c_c6.float()
+            self._ref_mean_sigma_scale = self._ref_mean_sigma_scale.float()
+            self._c_sigma_scale = self._c_sigma_scale.float()
         return self
 
     def forward(self, atomic_numbers, xyz_qm, q_total):
@@ -371,6 +450,49 @@ class EMLEBase(_torch.nn.Module):
             (N_BATCH, N_QM_ATOMS), and the A_thole tensor, with shape
             (N_BATCH, N_QM_ATOMS * 3, N_QM_ATOMS * 3).
         """
+        s, q_core, q_val, A_thole, _, _ = self._forward(
+            atomic_numbers, xyz_qm, q_total, False
+        )
+        return s, q_core, q_val, A_thole
+
+    def _forward(
+        self, atomic_numbers, xyz_qm, q_total, calc_dispersion: bool
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
+        """
+        Internal method that computes the outputs of the forward method and,
+        optionally, the dispersion parameters, with a single GPR kernel
+        evaluation.
+
+        Parameters
+        ----------
+
+        atomic_numbers: torch.Tensor (N_BATCH, N_QM_ATOMS,)
+            Atomic numbers of QM atoms.
+
+        xyz_qm: torch.Tensor (N_BATCH, N_QM_ATOMS, 3)
+            Positions of QM atoms in Angstrom.
+
+        q_total: torch.Tensor (N_BATCH,)
+            Total charge.
+
+        calc_dispersion: bool
+            Whether to compute the dispersion parameters. This requires a
+            model with 'c6_Z' and 'ref_values_c6' parameters.
+
+        Returns
+        -------
+
+        result: (torch.Tensor (N_BATCH, N_QM_ATOMS,),
+                 torch.Tensor (N_BATCH, N_QM_ATOMS,),
+                 torch.Tensor (N_BATCH, N_QM_ATOMS,),
+                 torch.Tensor (N_BATCH, N_QM_ATOMS * 3, N_QM_ATOMS * 3,),
+                 Optional[torch.Tensor] (N_BATCH, N_QM_ATOMS,),
+                 Optional[torch.Tensor] (N_BATCH, N_QM_ATOMS,))
+            Valence widths, core charges, valence charges, A_thole tensor,
+            XDM moments, and atomic radius scaling factors. The last two
+            are None unless 'calc_dispersion' is True. See
+            'get_dispersion_parameters' for their definition.
+        """
 
         # Mask for padded coordinates.
         mask = atomic_numbers > 0
@@ -392,6 +514,14 @@ class EMLEBase(_torch.nn.Module):
         else:
             ref_mean = _torch.stack([self._ref_mean_s, self._ref_mean_chi])
             c = _torch.stack([self._c_s, self._c_chi])
+
+        # Append the XDM moments and the radius scaling factors on request.
+        n_props = ref_mean.shape[0]
+        if calc_dispersion:
+            _, ref_mean_disp, c_disp = self._get_dispersion_gpr()
+            ref_mean = _torch.cat([ref_mean, ref_mean_disp])
+            c = _torch.cat([c, c_disp])
+
         gpr = self._gpr(aev, ref_mean, c, species_id)
         s = gpr[0]
         chi = gpr[1]
@@ -414,7 +544,108 @@ class EMLEBase(_torch.nn.Module):
 
         A_thole = self._get_A_thole(r_data, s, q_val, k, self.a_Thole)
 
-        return s, q_core, q_val, A_thole
+        c6: Optional[Tensor] = None
+        sigma_scale: Optional[Tensor] = None
+        if calc_dispersion:
+            # Read 'c6_Z' here rather than keeping the value returned above.
+            # Carrying it in an optional local between the two conditional
+            # blocks triggers an internal TorchScript error once this method
+            # is inlined into a larger scripted model.
+            c6_Z = self.c6_Z
+            if c6_Z is not None:
+                # Padded atoms are set to zero with a selection rather than
+                # a product, so that a non-finite gradient of a later
+                # operation on these zeros is discarded.
+                zeros = _torch.zeros_like(gpr[n_props])
+                c6 = _torch.where(mask, c6_Z[species_id] * gpr[n_props] ** 2, zeros)
+                sigma_scale = _torch.where(mask, gpr[n_props + 1], zeros)
+
+        return s, q_core, q_val, A_thole, c6, sigma_scale
+
+    def _get_dispersion_gpr(self) -> Tuple[Tensor, Tensor, Tensor]:
+        """
+        Internal method that returns 'c6_Z' and stacks the GPR coefficients
+        of the XDM moments and of the atomic radius scaling factors.
+
+        Returns
+        -------
+
+        result: (torch.Tensor (N_Z,),
+                 torch.Tensor (2, N_Z),
+                 torch.Tensor (2, N_Z, MAX_N_REF))
+            'c6_Z', the stacked reference means and GPR coefficients.
+        """
+        c6_Z = self.c6_Z
+        ref_mean_c6 = self._ref_mean_c6
+        c_c6 = self._c_c6
+        ref_mean_sigma_scale = self._ref_mean_sigma_scale
+        c_sigma_scale = self._c_sigma_scale
+        if (
+            c6_Z is None
+            or ref_mean_c6 is None
+            or c_c6 is None
+            or ref_mean_sigma_scale is None
+            or c_sigma_scale is None
+        ):
+            raise ValueError(
+                "The model has no dispersion parameters ('c6_Z', 'ref_values_c6')"
+            )
+        return (
+            c6_Z,
+            _torch.stack([ref_mean_c6, ref_mean_sigma_scale]),
+            _torch.stack([c_c6, c_sigma_scale]),
+        )
+
+    @_torch.jit.export
+    def get_dispersion_parameters(
+        self, atomic_numbers: Tensor, xyz_qm: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        """
+        Predict the dispersion parameters for a batch of QM systems. This
+        requires a model with 'c6_Z' and 'ref_values_c6' parameters.
+
+        The quantity called c6 is the XDM exchange-hole dipole moment <M1^2>
+        of each atom in atomic units. The atomic dispersion coefficient
+        follows from it and the isotropic atomic polarizability alpha as
+        C6 = 0.5 * c6 * alpha.
+
+        Parameters
+        ----------
+
+        atomic_numbers: torch.Tensor (N_BATCH, N_QM_ATOMS,)
+            Atomic numbers of QM atoms.
+
+        xyz_qm: torch.Tensor (N_BATCH, N_QM_ATOMS, 3)
+            Positions of QM atoms in Angstrom.
+
+        Returns
+        -------
+
+        result: (torch.Tensor (N_BATCH, N_QM_ATOMS,),
+                 torch.Tensor (N_BATCH, N_QM_ATOMS,))
+            XDM moments in atomic units and (dimensionless) atomic radius
+            scaling factors. Both are zero for padded atoms.
+        """
+        c6_Z, ref_mean, c = self._get_dispersion_gpr()
+
+        # Mask for padded coordinates.
+        mask = atomic_numbers > 0
+
+        # Convert the atomic numbers to species IDs.
+        species_id = self._species_map[atomic_numbers]
+
+        # Compute the AEVs.
+        aev = self._emle_aev_computer(species_id, xyz_qm)
+
+        gpr = self._gpr(aev, ref_mean, c, species_id)
+        # Padded atoms are set to zero with a selection rather than a product,
+        # so that a non-finite gradient of a later operation on these zeros
+        # is discarded.
+        zeros = _torch.zeros_like(gpr[0])
+        c6 = _torch.where(mask, c6_Z[species_id] * gpr[0] ** 2, zeros)
+        sigma_scale = _torch.where(mask, gpr[1], zeros)
+
+        return c6, sigma_scale
 
     @classmethod
     def _get_Kinv(cls, ref_features, sigma):
@@ -860,6 +1091,50 @@ class EMLEBase(_torch.nn.Module):
         mu_ind = EMLEBase._get_mu_ind(A_thole, mesh_data, charges_mm, s, mask)
         vpot_ind = EMLEBase._get_vpot_mu(mu_ind, mesh_data[2])
         return _torch.sum(vpot_ind * charges_mm, dim=1) * 0.5
+
+    @staticmethod
+    def get_isotropic_polarizabilities_thole(
+        A_thole: Tensor, mask: Optional[Tensor] = None
+    ) -> Tensor:
+        """
+        Calculate the isotropic atomic polarizabilities from the A_thole
+        tensor. The polarizability of an atom is one third of the trace of
+        the sum over all atoms of the corresponding 3x3 blocks of the inverse
+        of A_thole, i.e. of its molecular dipole response to a uniform field.
+
+        Parameters
+        ----------
+
+        A_thole: torch.Tensor (N_BATCH, N_QM_ATOMS * 3, N_QM_ATOMS * 3)
+            The A matrix for induced dipoles prediction.
+
+        mask: torch.Tensor (N_BATCH, N_QM_ATOMS), optional
+            Mask for padded coordinates. If given, the polarizabilities of
+            padded atoms are set to zero, otherwise they are equal to one.
+
+        Returns
+        -------
+
+        result: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            The isotropic atomic polarizabilities in Bohr^3.
+        """
+        n_batch = A_thole.shape[0]
+        n_atoms = A_thole.shape[1] // 3
+
+        # Solve for the response to a uniform unit field along each Cartesian
+        # axis, rather than computing the full inverse of A_thole.
+        fields = _torch.eye(3, dtype=A_thole.dtype, device=A_thole.device)
+        fields = fields.repeat(n_atoms, 1).expand(n_batch, -1, -1)
+        mu = EMLEBase._solve(A_thole, fields).reshape(n_batch, n_atoms, 3, 3)
+
+        alpha = _torch.diagonal(mu, dim1=2, dim2=3).sum(dim=-1) / 3.0
+
+        # Use a selection rather than a product, so that a non-finite gradient
+        # of a later operation on the zeros of the padded atoms is discarded.
+        if mask is not None:
+            alpha = _torch.where(mask, alpha, _torch.zeros_like(alpha))
+
+        return alpha
 
     @staticmethod
     def _get_mu_ind(

@@ -263,6 +263,21 @@ class EMLE(_torch.nn.Module):
                 if "sqrtk_ref" in params
                 else None
             ),
+            "c6_Z": (
+                _torch.tensor(params["c6_Z"], dtype=dtype, device=device)
+                if "c6_Z" in params
+                else None
+            ),
+            "ref_values_c6": (
+                _torch.tensor(params["c6_ref"], dtype=dtype, device=device)
+                if "c6_ref" in params
+                else None
+            ),
+            "ref_values_sigma_scale": (
+                _torch.tensor(params["sigma_scale_ref"], dtype=dtype, device=device)
+                if "sigma_scale_ref" in params
+                else None
+            ),
         }
 
         if method == "mm":
