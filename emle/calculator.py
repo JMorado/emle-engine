@@ -1320,7 +1320,7 @@ class EMLECalculator:
             self._max_mm_atoms = num_mm_atoms
 
         # Pad the MM coordinates and charges arrays to avoid re-jitting.
-        if self._max_mm_atoms > num_mm_atoms:
+        if 0 < num_mm_atoms < self._max_mm_atoms:
             num_pad = self._max_mm_atoms - num_mm_atoms
             xyz_mm_pad = num_pad * [[0.0, 0.0, 0.0]]
             charges_mm_pad = num_pad * [0.0]
@@ -1467,7 +1467,7 @@ class EMLECalculator:
                     dE_dcharges_mm = None
                     E_tot = E_vac
                     grad_qm = grad_vac
-                    grad_mm = None
+                    grad_mm = _np.zeros((0, 3), dtype=grad_qm.dtype)
 
             except Exception as e:
                 msg = f"Failed to compute EMLE energies and gradients: {e}"
@@ -1515,6 +1515,9 @@ class EMLECalculator:
                     msg = "Force deviation threshold reached!"
                     raise ValueError(msg)
 
+        if num_mm_atoms == 0:
+            dE_dcharges_mm = None
+
         if self._is_interpolate:
             # Compute the in vacuo MM energy and gradients for the QM region.
             if self._backend != None:
@@ -1537,6 +1540,8 @@ class EMLECalculator:
             dE_dxyz_qm, dE_dxyz_mm, dE_dcharges_mm_mm = _torch.autograd.grad(
                 E.sum(), (xyz_qm, xyz_mm, charges_mm), allow_unused=allow_unused
             )
+            if num_mm_atoms == 0:
+                dE_dcharges_mm_mm = None
             dE_dxyz_qm_bohr = dE_dxyz_qm.cpu().numpy() * _BOHR_TO_ANGSTROM
             dE_dxyz_mm_bohr = (
                 dE_dxyz_mm.cpu().numpy() * _BOHR_TO_ANGSTROM
@@ -1741,7 +1746,7 @@ class EMLECalculator:
         atomic_numbers = _np.array(atomic_numbers)
         charges_mm = _np.array(charges_mm)
         xyz_qm = _np.array(xyz_qm)
-        xyz_mm = _np.array(xyz_mm)
+        xyz_mm = _np.array(xyz_mm).reshape(-1, 3)
         if cell is not None:
             cell = _np.array(cell)
 
@@ -1820,7 +1825,7 @@ class EMLECalculator:
         # Return the energy and forces in OpenMM units, plus optional dE/dcharges_mm
         # for the chain-rule switching correction in Sire's C++ QM force.
         result = (
-            E_tot.item() * _HARTREE_TO_KJ_MOL,
+            float(E_tot) * _HARTREE_TO_KJ_MOL,
             (-grad_qm * _HARTREE_TO_KJ_MOL * _NANOMETER_TO_BOHR).tolist(),
             (
                 (
