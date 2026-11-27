@@ -12,6 +12,7 @@ from ..models import EMLE
 from ..models._utils import _sanitize_alpha_mode
 from ._gpr import GPR as _GPR
 from ._ivm import IVM as _IVM
+from ._loss import DispersionLoss as _DispersionLoss
 from ._loss import QEqLoss as _QEqLoss
 from ._loss import TholeLoss as _TholeLoss
 from ._utils import pad_to_max as _pad_to_max
@@ -26,6 +27,7 @@ class EMLETrainer:
         thole_loss=_TholeLoss,
         log_level=None,
         log_file=None,
+        dispersion_loss=_DispersionLoss,
     ):
         if emle_base is not _EMLEBase:
             raise TypeError("emle_base must be a reference to EMLEBase")
@@ -38,6 +40,10 @@ class EMLETrainer:
         if thole_loss is not _TholeLoss:
             raise TypeError("thole_loss must be a reference to TholeLoss")
         self._thole_loss = thole_loss
+
+        if dispersion_loss is not _DispersionLoss:
+            raise TypeError("dispersion_loss must be a reference to DispersionLoss")
+        self._dispersion_loss = dispersion_loss
 
         # First handle the logger.
         if log_level is None:
@@ -297,6 +303,9 @@ class EMLETrainer:
         plot_data_filename=None,
         device=_torch.device("cuda"),
         dtype=_torch.float64,
+        c6=None,
+        lr_c6=0.05,
+        l2_reg_c6=1.0,
     ):
         """
         Train an EMLE model.
@@ -321,7 +330,8 @@ class EMLETrainer:
 
         q_mol: array or tensor or list of scalars of shape (N_BATCH,)
             Total molecular charges. Only required when training Thole without QEq data using a
-            pre-trained EMLE model.
+            pre-trained EMLE model, or when training the dispersion model without
+            QEq data.
 
         alpha: array or tensor or list of tensor/arrays of shape (N_BATCH, 3, 3)
             Molecular polarizability tensors.
@@ -390,6 +400,16 @@ class EMLETrainer:
         dtype: torch.dtype
             Data type to use for training. Default is torch.float64.
 
+        c6: array or tensor or list of tensor/arrays of shape (N_BATCH, N_ATOMS)
+            Atomic XDM exchange-hole dipole moments <M1^2> in atomic units. If
+            provided, the dispersion model is trained on them.
+
+        lr_c6: float
+            Learning rate for the dispersion model.
+
+        l2_reg_c6: float
+            L2 regularization coefficient for the dispersion model training.
+
         Returns
         -------
 
@@ -400,20 +420,26 @@ class EMLETrainer:
         # _torch.autograd.set_detect_anomaly(True)
         train_qeq = q_core is not None and q_val is not None
         train_thole = alpha is not None
+        train_c6 = c6 is not None
 
         if emle_model is None and (not train_qeq or not train_thole):
             raise ValueError(
                 "Both QEq and Thole data must be provided when training EMLE from scratch."
             )
 
-        if not (train_qeq or train_thole):
+        if not (train_qeq or train_thole or train_c6):
             raise ValueError(
-                "At least one of (q_core and q_val) or alpha must be provided."
+                "At least one of (q_core and q_val), alpha or c6 must be provided."
             )
 
         if train_thole and not train_qeq and q_mol is None:
             raise ValueError(
                 "q_mol must be provided when training Thole without QEq data."
+            )
+
+        if train_c6 and not train_qeq and q_mol is None:
+            raise ValueError(
+                "q_mol must be provided when training c6 without QEq data."
             )
 
         # Checks for alpha_mode.
@@ -447,7 +473,7 @@ class EMLETrainer:
             q_mol_train = q_mol_train.to(device=device, dtype=dtype)
             q_core_train = q_core_train.to(device=device, dtype=dtype)
             q_train = q_train.to(device=device, dtype=dtype)
-        elif train_thole:
+        elif train_thole or train_c6:
             q_mol = _pad_to_max(q_mol)
             q_mol_train = q_mol[train_mask]
             q_mol = q_mol.to(device=device, dtype=dtype)
@@ -460,6 +486,19 @@ class EMLETrainer:
         if alpha_atomic is not None:
             alpha_atomic = _pad_to_max(alpha_atomic)[train_mask]
             alpha_atomic = alpha_atomic.to(device=device, dtype=dtype)
+
+        if train_c6:
+            c6 = _pad_to_max(c6)
+            if c6.shape != z.shape:
+                raise ValueError("c6 must contain one value for each atom in z.")
+            if not _torch.all(_torch.isfinite(c6[z > 0])):
+                raise ValueError("c6 must be finite.")
+            c6_train = c6[train_mask].to(device=device, dtype=dtype)
+
+        # Parameters of the polar hydrogen redistribution of a pre-trained
+        # model. They are not held by the EMLE base, so they are read from
+        # the model file and written back with the dispersion parameters.
+        polar_h_params = {}
 
         if not emle_model:
             _logger.info("Training EMLE model from scratch...")
@@ -546,6 +585,9 @@ class EMLETrainer:
                     else None
                 ),
             }
+            if train_c6:
+                params["c6_Z"] = _torch.ones(len(species), dtype=dtype, device=device)
+                params["ref_values_c6"] = _torch.ones_like(params["ref_values_s"])
 
             # Create the EMLE base instance.
             emle_base = self._emle_base(
@@ -569,6 +611,51 @@ class EMLETrainer:
                 dtype=dtype,
             )
             emle_base = emle._emle_base
+
+            import scipy.io
+
+            for key, value in scipy.io.loadmat(emle_model, squeeze_me=True).items():
+                if key in ("polar_h_fold", "polar_h_partners"):
+                    polar_h_params[key] = value
+
+            if train_c6 and emle_base.c6_Z is None:
+                # The pre-trained model has no dispersion parameters. Create a
+                # new EMLE base instance that has them, using ones as the
+                # initial guess.
+                params = {
+                    "a_QEq": emle_base.a_QEq.data,
+                    "a_Thole": emle_base.a_Thole.data,
+                    "ref_values_s": emle_base.ref_values_s.data,
+                    "ref_values_chi": emle_base.ref_values_chi.data,
+                    "k_Z": emle_base.k_Z.data,
+                    "sqrtk_ref": (
+                        emle_base.ref_values_sqrtk.data
+                        if alpha_mode == "flexible"
+                        else None
+                    ),
+                    "c6_Z": _torch.ones_like(emle_base.k_Z.data),
+                    "ref_values_c6": _torch.ones_like(emle_base.ref_values_s.data),
+                }
+                emle_base = self._emle_base(
+                    params=params,
+                    n_ref=emle_base._n_ref,
+                    ref_features=emle_base._ref_features,
+                    q_core=emle_base._q_core,
+                    emle_aev_computer=emle_base._emle_aev_computer,
+                    species=emle_base._species,
+                    alpha_mode=alpha_mode,
+                    device=_torch.device(device),
+                    dtype=dtype,
+                )
+
+                # Elements of the model without targets keep the initial guess.
+                missing = [int(x) for x in emle_base._species if x not in species]
+                if missing:
+                    _logger.warning(
+                        f"No c6 targets for the elements {missing} of the "
+                        "pre-trained model. Their dispersion parameters are "
+                        "left at the initial guess of one."
+                    )
 
         # Fit chi, a_QEq (QEq over chi predicted with GPR).
         if train_qeq:
@@ -630,6 +717,24 @@ class EMLETrainer:
                 )
                 self._thole_loss._update_sqrtk_gpr(emle_base)
 
+        # Fit c6_Z and ref_values_c6 (XDM moments predicted with GPR).
+        if train_c6:
+            _logger.info("Fitting c6_Z and ref_values_c6 values...")
+            self._train_model(
+                loss_class=self._dispersion_loss,
+                opt_param_names=["c6_Z", "ref_values_c6"],
+                lr=lr_c6,
+                epochs=epochs,
+                print_every=print_every,
+                emle_base=emle_base,
+                atomic_numbers=z_train,
+                xyz=xyz_train,
+                c6_target=c6_train,
+                l2_reg=l2_reg_c6,
+            )
+            self._dispersion_loss._update_c6_gpr(emle_base)
+            _logger.debug(f"Optimized c6_Z: {emle_base.c6_Z.data}")
+
         # Create the final model.
         emle_model = {
             "q_core": emle_base._q_core,
@@ -649,6 +754,17 @@ class EMLETrainer:
             "zid_map": emle_base._emle_aev_computer._zid_map,
             "computer_n_species": len(emle_base._emle_aev_computer._zid_map) - 1,
         }
+
+        # Add the dispersion parameters, if the model has them. The radius
+        # scaling factors are only written if they differ from their default
+        # value of one. The parameters of the polar hydrogen redistribution of
+        # a pre-trained model are kept.
+        if emle_base.c6_Z is not None:
+            emle_model["c6_Z"] = emle_base.c6_Z
+            emle_model["c6_ref"] = emle_base.ref_values_c6
+            if not _torch.all(emle_base.ref_values_sigma_scale == 1):
+                emle_model["sigma_scale_ref"] = emle_base.ref_values_sigma_scale
+            emle_model.update(polar_h_params)
 
         if model_filename is not None:
             self._write_model_to_file(emle_model, model_filename)
@@ -687,6 +803,13 @@ class EMLETrainer:
             plot_data["alpha_atomic_fixed_emle"] = self._thole_loss._get_alpha_atomic(
                 A_thole, z_mask
             )
+
+        if train_c6:
+            c6_pred, _ = emle_base.get_dispersion_parameters(
+                z.to(device=device, dtype=_torch.int64),
+                xyz.to(device=device, dtype=dtype),
+            )
+            plot_data.update({"c6_emle": c6_pred, "c6_qm": c6})
 
         if alpha_mode == "flexible":
             emle_base._alpha_mode = "flexible"

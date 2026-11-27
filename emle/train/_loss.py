@@ -355,3 +355,86 @@ class TholeLoss(_BaseLoss):
             emle_base.ref_values_sqrtk,
             emle_base._Kinv,
         )
+
+
+class DispersionLoss(_BaseLoss):
+    """
+    Loss function for the dispersion model. Used to train c6_Z and
+    ref_values_c6.
+
+    Parameters
+    ----------
+
+    emle_base: EMLEBase
+        EMLEBase model with dispersion parameters.
+
+    loss: torch.nn.Module, optional, default=torch.nn.MSELoss()
+        Loss function.
+    """
+
+    def __init__(self, emle_base, loss=_torch.nn.MSELoss()):
+        super().__init__()
+
+        from ..models._emle_base import EMLEBase
+
+        if not isinstance(emle_base, EMLEBase):
+            raise TypeError("emle_base must be an instance of EMLEBase")
+        self._emle_base = emle_base
+
+        if not isinstance(loss, _torch.nn.Module):
+            raise TypeError("loss must be an instance of torch.nn.Module")
+        self._loss = loss
+
+    def forward(self, atomic_numbers, xyz, c6_target, l2_reg=None):
+        """
+        Forward pass.
+
+        Parameters
+        ----------
+
+        atomic_numbers: torch.Tensor(N_BATCH, MAX_N_ATOMS)
+            Atomic numbers.
+
+        xyz: torch.Tensor(N_BATCH, MAX_N_ATOMS, 3)
+            Cartesian coordinates.
+
+        c6_target: torch.Tensor(N_BATCH, MAX_N_ATOMS)
+            Target XDM moments in atomic units.
+
+        l2_reg: float, optional, default=None
+            L2 regularization coefficient. If None, no regularization is applied.
+        """
+        # Recalculate reference values for c6.
+        self._update_c6_gpr(self._emle_base)
+
+        # Calculate the XDM moments.
+        c6, _ = self._emle_base.get_dispersion_parameters(atomic_numbers, xyz)
+
+        mask = atomic_numbers > 0
+        target = c6_target[mask]
+        values = c6[mask]
+
+        loss = self._loss(values, target)
+
+        if l2_reg is not None:
+            loss += (
+                l2_reg
+                * _torch.sum(
+                    (self._emle_base.ref_values_c6 - 1) ** 2 * self._emle_base._ref_mask
+                )
+                / _torch.sum(self._emle_base._n_ref)
+            )
+
+        return (
+            loss,
+            self._get_rmse(values, target),
+            self._get_max_error(values, target),
+        )
+
+    @staticmethod
+    def _update_c6_gpr(emle_base):
+        emle_base._ref_mean_c6, emle_base._c_c6 = emle_base._get_c(
+            emle_base._n_ref,
+            emle_base.ref_values_c6,
+            emle_base._Kinv,
+        )
