@@ -223,3 +223,15 @@ def test_interpolate_steps_config():
 
         # Stop the server.
         server.terminate()
+
+
+def test_qm_indices_without_interpolation():
+    """
+    Make sure that the indices of the QM region can be passed when not
+    interpolating, as a list or as the path to a file.
+    """
+    from emle.calculator import EMLECalculator
+
+    for qm_indices in ([0, 1, 2], "tests/input/adp_qm_indices.txt"):
+        calculator = EMLECalculator(backend=None, device="cpu", qm_indices=qm_indices)
+        assert calculator._settings["qm_indices"][:3] == [0, 1, 2]

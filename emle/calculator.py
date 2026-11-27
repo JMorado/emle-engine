@@ -491,6 +491,41 @@ class EMLECalculator:
             raise ValueError(msg)
         self._mult = mult
 
+        # Validate the indices for the QM region. Note that we don't check that
+        # they are valid, only that they are the correct type.
+        if qm_indices is None:
+            self._qm_indices = None
+        elif isinstance(qm_indices, list):
+            if not all(isinstance(x, int) for x in qm_indices):
+                msg = "'qm_indices' must be a list of 'int' types"
+                _logger.error(msg)
+                raise TypeError(msg)
+            self._qm_indices = qm_indices
+        elif isinstance(qm_indices, str):
+            # Convert to an absolute path.
+            qm_indices = _os.path.abspath(qm_indices)
+
+            if not _os.path.isfile(qm_indices):
+                msg = f"Unable to locate 'qm_indices' file: {qm_indices}"
+                _logger.error(msg)
+                raise IOError(msg)
+
+            # Read the indices into a list.
+            indices = []
+            with open(qm_indices, "r") as f:
+                for line in f:
+                    try:
+                        indices.append(int(line.strip()))
+                    except:
+                        msg = f"Unable to read 'qm_indices' from file: {qm_indices}"
+                        _logger.error(msg)
+                        raise ValueError(msg)
+            self._qm_indices = indices
+        else:
+            msg = "'qm_indices' must be of type 'list' or 'str'"
+            _logger.error(msg)
+            raise TypeError(msg)
+
         # Create the EMLE model instance. With an 'emle-mace' base backend
         # alpha_mode is handled by MACEEMLEJoint, so the internal EMLE is fixed.
         _base_backend = backend[0] if isinstance(backend, (tuple, list)) else backend
@@ -920,39 +955,6 @@ class EMLECalculator:
                 msg = "'qm_indices' must be specified when interpolating"
                 _logger.error(msg)
                 raise ValueError(msg)
-
-            # Validate the indices. Note that we don't check that the are valid, only
-            # that they are the correct type.
-            if isinstance(qm_indices, list):
-                if not all(isinstance(x, int) for x in qm_indices):
-                    msg = "'qm_indices' must be a list of 'int' types"
-                    _logger.error(msg)
-                    raise TypeError(msg)
-                self._qm_indices = qm_indices
-            elif isinstance(qm_indices, str):
-                # Convert to an absolute path.
-                qm_indices = _os.path.abspath(qm_indices)
-
-                if not _os.path.isfile(qm_indices):
-                    msg = f"Unable to locate 'qm_indices' file: {qm_indices}"
-                    _logger.error(msg)
-                    raise IOError(msg)
-
-                # Read the indices into a list.
-                indices = []
-                with open(qm_indices, "r") as f:
-                    for line in f:
-                        try:
-                            indices.append(int(line.strip()))
-                        except:
-                            msg = f"Unable to read 'qm_indices' from file: {qm_indices}"
-                            _logger.error(msg)
-                            raise ValueError(msg)
-                self._qm_indices = indices
-            else:
-                msg = "'qm_indices' must be of type 'list' or 'str'"
-                _logger.error(msg)
-                raise TypeError(msg)
 
             # Make sure the number of interpolation steps has been set if more
             # than one lambda value has been specified.
