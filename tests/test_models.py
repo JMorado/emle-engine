@@ -2460,11 +2460,12 @@ def test_emle_dispersion_model_composite(
     )
 
 
-def _lj_qm_parameters(model, atomic_numbers, xyz_qm):
+def _lj_qm_parameters(model, atomic_numbers, xyz_qm, polar_h=(), fold=1.0):
     """
     The Lennard-Jones parameters of the QM atoms of one system, in Bohr and
     Hartree, evaluated with NumPy from the properties predicted by the base
-    model.
+    model. Each polar hydrogen in 'polar_h', given with the atom it is bonded
+    to, keeps the fraction 'fold' of its dispersion coefficient.
     """
     base = model._emle_base
     atomic_numbers = atomic_numbers.unsqueeze(0)
@@ -2479,6 +2480,11 @@ def _lj_qm_parameters(model, atomic_numbers, xyz_qm):
     )
 
     C6 = 0.5 * moment * alpha
+    sqrt_C6 = numpy.sqrt(C6)
+    for h, x in polar_h:
+        sqrt_C6[x] += (1.0 - fold**0.5) * numpy.sqrt(C6[h])
+        sqrt_C6[h] = fold**0.5 * numpy.sqrt(C6[h])
+    C6 = sqrt_C6**2
     rmin = 2.0 * 2.54 * alpha ** (1.0 / 7.0) * sigma_scale
     return rmin / 2.0 ** (1.0 / 6.0), C6 / (2.0 * rmin**6)
 
@@ -2946,15 +2952,13 @@ def test_emle_lj_errors(dispersion_model):
     # and 'c6_Z' and 'c6_ref' must be given together.
     with pytest.raises(ValueError, match="no dispersion parameters"):
         EMLE(dispersion_mode="lj")
-    # The polar hydrogen fold is not supported.
     params = scipy.io.loadmat(path, squeeze_me=True)
     params = {k: v for k, v in params.items() if not k.startswith("__")}
-    params["polar_h_fold"] = 0.04
-    fold = os.path.join(os.path.dirname(path), "fold.mat")
-    scipy.io.savemat(fold, params)
-    with pytest.raises(ValueError, match="polar hydrogen fold is not supported"):
-        EMLE(model=fold, dispersion_mode="lj")
-    assert EMLE(model=fold)(*inputs).shape == (2, 1)
+    for missing in ("c6_Z", "c6_ref"):
+        incomplete = os.path.join(os.path.dirname(path), "incomplete.mat")
+        scipy.io.savemat(incomplete, {k: v for k, v in params.items() if k != missing})
+        with pytest.raises(ValueError):
+            EMLE(model=incomplete)
 
     # The options are only valid with Lennard-Jones embedding.
     for name, value in [("mm_sigma", numpy.ones(n_qm)), ("lj_cutoff", 12.0)]:
@@ -3109,3 +3113,87 @@ def test_emle_lj_openmm():
     n = n_qm + n_mm
     E_tail = E_tail * n / (n + 1)
     assert abs(E_tail - E_tail_ref) < 1e-6 * abs(E_tail_ref)
+
+
+@pytest.mark.parametrize("fold", [0.0, 0.04])
+def test_emle_lj_polar_h_fold(fold, dispersion_model):
+    """
+    Check the Lennard-Jones energy of a model that moves part of the
+    dispersion coefficients of the polar hydrogens to the atoms they are
+    bonded to, including the case where the hydrogens are left without a
+    Lennard-Jones interaction.
+    """
+    import pickle
+
+    import scipy.io
+
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    lj_inputs = dict(sigma_mm=sigma_mm, epsilon_mm=epsilon_mm)
+    cell = 35.0 * torch.eye(3, dtype=torch.float64)
+
+    # The two N-H groups of the molecule, and all of its bonds.
+    polar_h = [(7, 6), (17, 16)]
+    r = torch.cdist(xyz_qm, xyz_qm).numpy()
+    bonds = [(i, j) for i, j in zip(*numpy.nonzero(r < 1.7)) if i < j]
+    assert all(bond in bonds for bond in [(6, 7), (16, 17)])
+
+    params = scipy.io.loadmat(dispersion_model[0], squeeze_me=True)
+    params = {k: v for k, v in params.items() if not k.startswith("__")}
+    params["polar_h_fold"] = fold
+    path = os.path.join(os.path.dirname(dispersion_model[0]), "fold.mat")
+    scipy.io.savemat(path, params)
+
+    kwargs = dict(device=torch.device("cpu"), dtype=torch.float64)
+    lj_kwargs = dict(
+        dispersion_mode="lj",
+        lj_cutoff=6.0,
+        lj_switch_distance=4.5,
+        lj_correction_sigma=sigma_mm,
+        lj_correction_epsilon=epsilon_mm,
+    )
+    model = EMLE(model=path, **lj_kwargs, **kwargs)
+    no_fold = EMLE(model=dispersion_model[0], **lj_kwargs, **kwargs)
+
+    def run(m):
+        x = xyz_qm.clone().requires_grad_(True)
+        y = xyz_mm.clone().requires_grad_(True)
+        energy = m(atomic_numbers, charges_mm, x, y, cell=cell, **lj_inputs)
+        return (energy,) + torch.autograd.grad(energy[2].sum(), (x, y))
+
+    # The energy and its gradients are finite, and only the Lennard-Jones
+    # energy differs from that of the model without the fold.
+    with pytest.raises(ValueError, match="requires the QM bonds"):
+        run(model)
+    model.set_polar_h_bonds(bonds)
+    expected = run(model)
+    assert all(torch.all(torch.isfinite(x)) for x in expected)
+    E_no_fold = run(no_fold)[0]
+    assert torch.equal(expected[0][:2], E_no_fold[:2])
+    assert not torch.allclose(expected[0][2], E_no_fold[2], rtol=1e-2)
+
+    # Compare with a NumPy evaluation.
+    E_lj = _lj_reference(
+        *_lj_qm_parameters(model, atomic_numbers, xyz_qm, polar_h, fold),
+        xyz_qm,
+        xyz_mm,
+        sigma_mm,
+        epsilon_mm,
+        6.0,
+        4.5,
+        cell,
+        sigma_mm,
+        epsilon_mm,
+    )
+    assert abs(expected[0][2, 0].item() - E_lj) < 1e-10 * abs(E_lj)
+
+    # The bonds are kept by TorchScript and pickle.
+    buffer = io.BytesIO()
+    torch.jit.save(torch.jit.script(model), buffer)
+    buffer.seek(0)
+    for m in [torch.jit.load(buffer), pickle.loads(pickle.dumps(model))]:
+        for a, b in zip(run(m), expected):
+            assert torch.allclose(a, b, rtol=1e-9, atol=1e-12)
+
+    # Bonds that have no polar hydrogen leave the energy unchanged.
+    model.set_polar_h_bonds([(0, 1)])
+    assert torch.allclose(run(model)[0], E_no_fold, rtol=1e-9, atol=1e-12)

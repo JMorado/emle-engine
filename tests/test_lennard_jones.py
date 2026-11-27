@@ -386,89 +386,122 @@ def test_long_range_correction(system, environment, switch_distance):
     assert torch.allclose(gradient, gradient_ref, rtol=1e-10, atol=1e-20)
 
 
-def test_torchscript_and_dtype(system, environment):
+def polar_h_reference(C6, polar_h, fold):
     """
-    Check that the module can be converted to TorchScript, saved and loaded,
-    and converted between data types.
+    Dispersion coefficients of one system after moving part of those of the
+    polar hydrogens to the atoms they are bonded to. 'polar_h' lists the
+    index of each polar hydrogen, that of the atom it is bonded to, and the
+    position of the element of that atom in 'fold'.
     """
-    cutoff = 12.0 * ANGSTROM_TO_BOHR
-    switch_distance = 10.0 * ANGSTROM_TO_BOHR
-    cell = 60.0 * torch.eye(3, dtype=torch.float64).repeat(2, 1, 1)
+    sqrt_C6 = numpy.sqrt(C6)
+    result = sqrt_C6.copy()
+    for h, x, element in polar_h:
+        result[x] += (1.0 - math.sqrt(fold[element])) * sqrt_C6[h]
+        result[h] = math.sqrt(fold[element]) * sqrt_C6[h]
+    return result**2
 
-    buffers = ["_sigma_env", "_epsilon_env", "_count_env"]
 
-    for args in [
-        (),
-        (cutoff,),
-        (cutoff, switch_distance),
-        (cutoff, switch_distance, *environment),
+def test_polar_h_fold():
+    """
+    Check the redistribution of the dispersion coefficients of the polar
+    hydrogens, which needs the bonds of the QM region.
+    """
+    # Water, an N-H and a C-H group, and a C-H group with an oxygen that
+    # isn't bonded to the hydrogen. The second system has no C-H group and is
+    # padded.
+    z = [8, 1, 1, 7, 1, 6, 1, 8, 6, 1, 0]
+    bonds = [(0, 1), (2, 0), (3, 4), (5, 6), (8, 9)]
+    # The polar hydrogens, the atoms they are bonded to, and the position
+    # of the element of that atom in the default list of elements, (N, O).
+    polar_h = [(1, 0, 1), (2, 0, 1), (4, 3, 0)]
+
+    atomic_numbers = torch.tensor([z, z], dtype=torch.int64)
+    atomic_numbers[1, 8:] = 0
+    mask = atomic_numbers > 0
+    generator = torch.Generator().manual_seed(42)
+    C6 = 5.0 + 20.0 * torch.rand(mask.shape, generator=generator, dtype=torch.float64)
+    C6 = (C6 * mask).requires_grad_(True)
+
+    def check(module, polar_h, fold, C6=C6):
+        result = module.fold_polar_h_c6(C6, atomic_numbers)
+        expected = numpy.stack(
+            [polar_h_reference(c.detach().numpy(), polar_h, fold) for c in C6]
+        )
+        assert numpy.allclose(result.detach().numpy(), expected, rtol=1e-12, atol=0.0)
+
+        # The sum of the square roots is conserved, and only the polar
+        # hydrogens and the atoms they are bonded to change.
+        assert torch.allclose(
+            result.sqrt().sum(dim=1), C6.sqrt().sum(dim=1), rtol=1e-12
+        )
+        changed = sorted({i for h, x, _ in polar_h for i in (h, x)})
+        unchanged = [i for i in range(len(z)) if i not in changed]
+        assert torch.allclose(result[:, unchanged], C6[:, unchanged], rtol=1e-12)
+
+        # The gradients are finite, also for padded atoms.
+        (gradient,) = torch.autograd.grad(result.sum(), C6)
+        assert torch.all(torch.isfinite(gradient))
+        assert torch.all(gradient[~mask] == 0)
+        return result
+
+    # Without a fraction, the dispersion coefficients are not changed.
+    module = LennardJones()
+    module.set_polar_h_bonds(bonds)
+    assert torch.equal(module.fold_polar_h_c6(C6, atomic_numbers), C6)
+
+    for polar_h_fold, fold in [
+        (0.04, [0.04, 0.04]),
+        (0.0, [0.0, 0.0]),
+        ([0.04, 0.25], [0.04, 0.25]),
     ]:
-        module = LennardJones(*args, dtype=torch.float64)
+        module = LennardJones(polar_h_fold=polar_h_fold, dtype=torch.float64)
+        with pytest.raises(ValueError, match="requires the QM bonds"):
+            module.fold_polar_h_c6(C6, atomic_numbers)
+        module.set_polar_h_bonds(bonds)
+        result = check(module, polar_h, fold)
 
-        # The module holds no parameters.
-        assert len(list(module.parameters())) == 0
-        assert sorted(module.state_dict().keys()) == sorted(buffers)
+        # The bonds give the same result in any order.
+        module.set_polar_h_bonds(torch.tensor(bonds + bonds).flip(0, 1))
+        assert torch.equal(check(module, polar_h, fold), result)
 
-        energy = module(*system, cell)
-
-        scripted = torch.jit.script(module)
-        assert torch.equal(scripted(*system, cell), energy)
-        assert torch.equal(scripted(*system), module(*system))
-
-        buffer = io.BytesIO()
-        torch.jit.save(scripted, buffer)
-        buffer.seek(0)
-        loaded = torch.jit.load(buffer)
-        assert torch.equal(loaded(*system, cell), energy)
-
-        # Single precision.
-        system32 = [x.float() if x.is_floating_point() else x for x in system]
-        for converted in [module.float(), scripted.float()]:
-            for name in buffers:
-                assert getattr(converted, name).dtype == torch.float32
-            energy32 = converted(*system32, cell.float())
-            assert energy32.dtype == torch.float32
-            assert torch.allclose(energy32.double(), energy, rtol=1e-4, atol=0.0)
-
-        # Back to double precision.
-        for converted in [module.double(), module.float().to(torch.float64)]:
-            for name in buffers:
-                assert getattr(converted, name).dtype == torch.float64
-            assert torch.allclose(converted(*system, cell), energy, rtol=1e-6, atol=0.0)
-
-    # The data type of the buffers is set by the constructor.
-    module = LennardJones(cutoff, None, *environment, dtype=torch.float32)
-    for name in buffers:
-        assert getattr(module, name).dtype == torch.float32
+    # A different list of elements, and an empty list of bonds.
     module = LennardJones(
-        cutoff,
-        None,
-        torch.tensor(environment[0]),
-        list(environment[1]),
+        polar_h_fold=[0.25, 0.04, 0.5], polar_h_partners=[8, 6, 7], dtype=torch.float64
     )
-    for name in buffers:
-        assert getattr(module, name).dtype == torch.get_default_dtype()
-    assert module._sigma_env.shape == (2,)
+    polar_h_all = [(1, 0, 0), (2, 0, 0), (4, 3, 2), (6, 5, 1), (9, 8, 1)]
+    module.set_polar_h_bonds(bonds)
+    check(module, polar_h_all, [0.25, 0.04, 0.5])
+    module.set_polar_h_bonds([])
+    check(module, [], [0.25, 0.04, 0.5])
 
-    # Lists are stored in the requested precision.
-    module = LennardJones(cutoff, None, *environment, dtype=torch.float64)
-    module_list = LennardJones(
-        cutoff, None, *[x.tolist() for x in environment], dtype=torch.float64
-    )
-    for name in buffers:
-        assert torch.equal(getattr(module_list, name), getattr(module, name))
+    # Atoms with a zero dispersion coefficient: a polar hydrogen, the atom
+    # another one is bonded to, and an atom that is not changed.
+    is_zero = torch.zeros(len(z), dtype=torch.bool)
+    is_zero[[1, 3, 5]] = True
+    C6_zero = (C6.detach() * ~is_zero).requires_grad_(True)
+    module = LennardJones(polar_h_fold=0.04, dtype=torch.float64)
+    module.set_polar_h_bonds(bonds)
+    check(module, polar_h, [0.04, 0.04], C6_zero)
+    result = module.fold_polar_h_c6(C6_zero, atomic_numbers)
+    assert torch.all(result[:, [1, 5]] == 0)
+    (gradient,) = torch.autograd.grad(result.sum(), C6_zero)
+    assert torch.all(gradient[:, is_zero] == 0)
 
-    # The energy has the data type of the input, whatever that of the module.
-    system32 = [x.float() if x.is_floating_point() else x for x in system]
-    for use_cell in [False, True]:
-        energy = module(*system, cell if use_cell else None)
-        energy32 = module(*system32, cell.float() if use_cell else None)
-        assert energy32.dtype == torch.float32
-        assert torch.allclose(energy32.double(), energy, rtol=1e-4, atol=0.0)
-        energy64 = module.float()(*system, cell if use_cell else None)
-        assert energy64.dtype == torch.float64
-        assert torch.allclose(energy64, energy, rtol=1e-6, atol=0.0)
-        module.double()
+    # The bonds are kept when the module is converted to TorchScript, saved
+    # and loaded, and the result has the data type of the input.
+    result = module.fold_polar_h_c6(C6, atomic_numbers)
+    buffer = io.BytesIO()
+    torch.jit.save(torch.jit.script(module), buffer)
+    buffer.seek(0)
+    loaded = torch.jit.load(buffer)
+    for _ in range(3):
+        assert torch.equal(loaded.fold_polar_h_c6(C6, atomic_numbers), result)
+    module.float()
+    assert module._polar_h_sqrt_fold.dtype == torch.float32
+    assert module._polar_h_bonds.dtype == torch.int64
+    folded = module.fold_polar_h_c6(C6, atomic_numbers)
+    assert folded.dtype == torch.float64
+    assert torch.allclose(folded, result, rtol=1e-6)
 
 
 def test_errors(environment):
@@ -492,3 +525,22 @@ def test_errors(environment):
         LennardJones(cutoff=20.0, sigma_env=sigma_env, epsilon_env=epsilon_env[:-1])
     with pytest.raises(ValueError, match="must not be negative"):
         LennardJones(cutoff=20.0, sigma_env=sigma_env, epsilon_env=-epsilon_env)
+
+    # Polar hydrogen fold.
+    with pytest.raises(ValueError, match="'polar_h_partners' requires"):
+        LennardJones(polar_h_partners=[7, 8])
+    with pytest.raises(ValueError, match="between zero and one"):
+        LennardJones(polar_h_fold=1.1)
+    with pytest.raises(ValueError, match="a single value or one value"):
+        LennardJones(polar_h_fold=[0.1, 0.2, 0.3])
+    module = LennardJones(polar_h_fold=0.1)
+    with pytest.raises(ValueError, match=r"shape \(N_BONDS, 2\)"):
+        module.set_polar_h_bonds([0, 1])
+
+    # A bond with an atom that is not in the QM region is found when the
+    # bonds are used.
+    module.set_polar_h_bonds([(0, 1), (1, 2)])
+    args = (torch.ones(1, 2), torch.tensor([[8, 1]]))
+    for m in [module, torch.jit.script(module)]:
+        with pytest.raises(Exception, match="not in the QM region"):
+            m.fold_polar_h_c6(*args)

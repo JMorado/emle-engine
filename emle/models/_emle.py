@@ -15,6 +15,7 @@ import numpy as _np
 import scipy.io as _scipy_io
 import torch as _torch
 import torchani as _torchani
+from loguru import logger as _logger
 from torch import Tensor
 
 from ._emle_base import EMLEBase as _EMLEBase
@@ -170,8 +171,11 @@ class EMLE(_torch.nn.Module):
                     rules. The parameters of the QM atoms are derived from
                     their predicted dispersion coefficients and
                     polarizabilities, which requires a model with dispersion
-                    parameters ('c6_Z' and 'c6_ref'). For the 'mm' method,
-                    'mm_sigma' and 'mm_epsilon' are used instead. The
+                    parameters ('c6_Z' and 'c6_ref'). If the model has a
+                    'polar_h_fold' parameter, part of the dispersion
+                    coefficient of each polar hydrogen is moved to the atom
+                    it is bonded to (see set_polar_h_bonds). For the 'mm'
+                    method, 'mm_sigma' and 'mm_epsilon' are used instead. The
                     parameters of the MM atoms are passed to the forward
                     method, which then returns the Lennard-Jones energy as a
                     third component.
@@ -338,6 +342,10 @@ class EMLE(_torch.nn.Module):
         except:
             raise IOError(f"Unable to load model parameters from: '{model}'")
 
+        # The fraction of its dispersion coefficient kept by a polar hydrogen,
+        # and the elements whose bonded hydrogens are polar (optional).
+        polar_h_fold = None
+        polar_h_partners = None
         if dispersion_mode == "lj" and method != "mm":
             if "c6_Z" not in params or "c6_ref" not in params:
                 raise ValueError(
@@ -345,10 +353,8 @@ class EMLE(_torch.nn.Module):
                     "parameters ('c6_Z' and 'c6_ref')"
                 )
             if "polar_h_fold" in params:
-                raise ValueError(
-                    "The model has a 'polar_h_fold' parameter. The polar "
-                    "hydrogen fold is not supported"
-                )
+                polar_h_fold = params["polar_h_fold"]
+                polar_h_partners = params.get("polar_h_partners")
 
         q_core = _torch.tensor(params["q_core"], dtype=dtype, device=device)
         aev_mask = _torch.tensor(params["aev_mask"], dtype=_torch.bool, device=device)
@@ -478,6 +484,8 @@ class EMLE(_torch.nn.Module):
                 switch_distance=lj_switch_distance,
                 sigma_env=lj_correction_sigma,
                 epsilon_env=lj_correction_epsilon,
+                polar_h_fold=polar_h_fold,
+                polar_h_partners=polar_h_partners,
                 dtype=dtype,
             ).to(device)
         else:
@@ -572,6 +580,28 @@ class EMLE(_torch.nn.Module):
         if values.ndim != 1:
             raise ValueError(f"'{name}' must be a 1D array")
         return values
+
+    def set_polar_h_bonds(self, bonds):
+        """
+        Set the bonds of the QM region, which are used to find the polar
+        hydrogens when the model has a 'polar_h_fold' parameter and
+        'dispersion_mode' is "lj". An empty list means there are no bonds.
+        Call this method before converting the model to TorchScript.
+        This does nothing if 'dispersion_mode' is None.
+
+        Parameters
+        ----------
+
+        bonds: List[Tuple[int, int]], numpy.ndarray, torch.Tensor (N_BONDS, 2)
+            The indices of the atoms of each bond, within the QM region.
+        """
+        if self._lj is None:
+            _logger.debug(
+                "The bonds of the QM region are not used without Lennard-Jones "
+                "embedding."
+            )
+            return
+        self._lj.set_polar_h_bonds(bonds)
 
     def to(self, *args, **kwargs):
         """
@@ -1005,6 +1035,7 @@ class EMLE(_torch.nn.Module):
             # predicted properties.
             alpha = self._emle_base.get_isotropic_polarizabilities_thole(A_thole, mask)
             C6 = self._lj.get_dispersion_coefficients(c6, alpha)
+            C6 = self._lj.fold_polar_h_c6(C6, self._atomic_numbers)
             sigma_qm, epsilon_qm = self._lj.get_parameters(C6, alpha, sigma_scale, mask)
         elif mm_sigma is not None and mm_epsilon is not None:
             # Use the MM Lennard-Jones parameters of the QM atoms.

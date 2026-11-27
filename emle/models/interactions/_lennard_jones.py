@@ -28,7 +28,9 @@ class LennardJones(_torch.nn.Module):
     The Lennard-Jones parameters of the QM atoms can be derived from the
     properties predicted by EMLEBase: get_dispersion_coefficients gives the
     dispersion coefficients and get_parameters the Lennard-Jones parameters.
-    All quantities are in atomic units.
+    Optionally, fold_polar_h_c6 moves part of the dispersion coefficients
+    of the polar hydrogens to the atoms they are bonded to. All quantities
+    are in atomic units.
     """
 
     def __init__(
@@ -37,6 +39,8 @@ class LennardJones(_torch.nn.Module):
         switch_distance=None,
         sigma_env=None,
         epsilon_env=None,
+        polar_h_fold=None,
+        polar_h_partners=None,
         dtype=None,
     ):
         """
@@ -64,6 +68,17 @@ class LennardJones(_torch.nn.Module):
         epsilon_env: List[float], Tuple[float], numpy.ndarray, torch.Tensor (N_ENV,)
             The Lennard-Jones epsilon, in Hartree, of all MM atoms of the
             system. Atoms with a zero epsilon are ignored.
+
+        polar_h_fold: float, List[float], Tuple[float], numpy.ndarray, torch.Tensor
+            The fraction of its dispersion coefficient that a polar hydrogen
+            keeps in fold_polar_h_c6, between zero and one. Either a single
+            value or one value for each element of 'polar_h_partners'. If
+            None, the dispersion coefficients are not changed.
+
+        polar_h_partners: List[int], Tuple[int], numpy.ndarray, torch.Tensor
+            The atomic numbers of the elements whose bonded hydrogens are
+            polar. If None, nitrogen and oxygen are used. Requires
+            'polar_h_fold'.
 
         dtype: torch.dtype
             The data type to use for floating point tensors.
@@ -125,9 +140,39 @@ class LennardJones(_torch.nn.Module):
             epsilon = types[:, 1].contiguous()
             count = count.to(dtype)
 
+        if polar_h_partners is not None and polar_h_fold is None:
+            raise ValueError("'polar_h_partners' requires 'polar_h_fold'")
+
+        # The elements with polar hydrogens and the square root of the
+        # fraction of the dispersion coefficient kept by their hydrogens.
+        partners = _torch.empty(0, dtype=_torch.int64)
+        sqrt_fold = _torch.empty(0, dtype=dtype)
+        if polar_h_fold is not None:
+            if polar_h_partners is None:
+                polar_h_partners = [7, 8]
+            partners = _torch.atleast_1d(
+                _torch.as_tensor(polar_h_partners, dtype=_torch.int64).detach().cpu()
+            )
+            fold = _torch.as_tensor(polar_h_fold, dtype=_torch.float64).detach().cpu()
+            if fold.ndim > 1 or (fold.ndim == 1 and fold.shape != partners.shape):
+                raise ValueError(
+                    "'polar_h_fold' must be a single value or one value for "
+                    "each element of 'polar_h_partners'"
+                )
+            if not bool(_torch.all((fold >= 0.0) & (fold <= 1.0))):
+                raise ValueError("'polar_h_fold' must be between zero and one")
+            sqrt_fold = _torch.sqrt(fold).expand(partners.shape).to(dtype).contiguous()
+
         self.register_buffer("_sigma_env", sigma)
         self.register_buffer("_epsilon_env", epsilon)
         self.register_buffer("_count_env", count)
+        self.register_buffer("_polar_h_partners", partners)
+        self.register_buffer("_polar_h_sqrt_fold", sqrt_fold)
+
+        # The bonds of the QM region, see set_polar_h_bonds.
+        self._use_polar_h_bonds = False
+        self._polar_h_max_index = -1
+        self.register_buffer("_polar_h_bonds", _torch.empty(0, 2, dtype=_torch.int64))
 
         # Store the cutoff and the fraction of it over which the switching
         # function is applied.
@@ -172,6 +217,149 @@ class LennardJones(_torch.nn.Module):
             The atomic dispersion coefficients in Hartree Bohr^6.
         """
         return 0.5 * c6 * alpha
+
+    def set_polar_h_bonds(self, bonds):
+        """
+        Set the bonds of the QM region, which are used by fold_polar_h_c6 to
+        find the polar hydrogens. An empty list means there are no bonds.
+        Call this method before converting the module to TorchScript.
+
+        Parameters
+        ----------
+
+        bonds: List[Tuple[int, int]], numpy.ndarray, torch.Tensor (N_BONDS, 2)
+            The indices of the atoms of each bond, within the QM region.
+        """
+        bonds = _torch.as_tensor(bonds, dtype=_torch.int64).detach()
+        if bonds.numel() == 0:
+            bonds = _torch.empty(0, 2, dtype=_torch.int64)
+        if bonds.ndim != 2 or bonds.shape[1] != 2:
+            raise ValueError("'bonds' must have shape (N_BONDS, 2)")
+        if bool(_torch.any(bonds < 0)):
+            raise ValueError("'bonds' must not contain negative indices")
+        self._polar_h_bonds = bonds.to(self._polar_h_bonds.device)
+        self._use_polar_h_bonds = True
+
+        # Store the largest index, so that the bonds can be checked against
+        # the size of the QM region without reading the tensor.
+        self._polar_h_max_index = -1
+        if bonds.numel() > 0:
+            self._polar_h_max_index = int(bonds.max())
+
+    def _get_polar_h(self, atomic_numbers: Tensor) -> Tuple[Tensor, Tensor]:
+        """
+        Internal method, finds the polar hydrogens, i.e. the hydrogens that
+        are bonded to an atom of one of the elements in 'polar_h_partners',
+        and the atoms they are bonded to.
+
+        The bonds must be supplied with set_polar_h_bonds.
+
+        Parameters
+        ----------
+
+        atomic_numbers: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            Atomic numbers of QM atoms. Padded atoms have atomic number zero.
+
+        Returns
+        -------
+
+        result: (torch.Tensor (N_BATCH, N_QM_ATOMS), torch.Tensor (N_BATCH, N_QM_ATOMS))
+            The mask of the polar hydrogens and, for each of them, the index
+            of the atom it is bonded to.
+        """
+        if not self._use_polar_h_bonds:
+            raise ValueError(
+                "Polar hydrogen redistribution requires the QM bonds. "
+                "Call set_polar_h_bonds (an empty list is allowed)."
+            )
+        if self._polar_h_bonds.shape[0] == 0:
+            # There are no polar hydrogens without bonds.
+            is_polar = atomic_numbers < 0
+            partner = _torch.zeros_like(atomic_numbers)
+        else:
+            if self._polar_h_max_index >= atomic_numbers.shape[1]:
+                raise ValueError(
+                    "The bonds set with set_polar_h_bonds contain an index "
+                    "that is not in the QM region"
+                )
+
+            # Each bond in both directions: a candidate hydrogen and the
+            # atom that it is bonded to.
+            index_h = self._polar_h_bonds.flatten()
+            index_x = self._polar_h_bonds.flip([1]).flatten()
+            z_x = atomic_numbers[:, index_x]
+            is_polar_bond = (atomic_numbers[:, index_h] == 1) & (
+                z_x.unsqueeze(-1) == self._polar_h_partners
+            ).any(dim=-1)
+
+            # Assign the bonds to the atoms.
+            atoms = _torch.arange(atomic_numbers.shape[1], device=index_h.device)
+            is_polar_bond = is_polar_bond.unsqueeze(2) & (index_h.unsqueeze(1) == atoms)
+            is_polar = is_polar_bond.any(dim=1)
+            partner = (is_polar_bond * index_x.unsqueeze(1)).amax(dim=1)
+
+        return is_polar, partner
+
+    @_torch.jit.export
+    def fold_polar_h_c6(self, C6: Tensor, atomic_numbers: Tensor) -> Tensor:
+        """
+        Move part of the dispersion coefficient of each polar hydrogen to
+        the atom it is bonded to (Cole et al., J. Chem. Theory Comput. 12,
+        2312 (2016)). A hydrogen H bonded to an atom X of one of the
+        elements in 'polar_h_partners' keeps the fraction f of its
+        dispersion coefficient given by 'polar_h_fold':
+
+            sqrt(C6_X) <- sqrt(C6_X) + (1 - sqrt(f)) * sqrt(C6_H)
+            sqrt(C6_H) <- sqrt(f) * sqrt(C6_H)
+
+        which conserves the sum of sqrt(C6) over the atoms. The dispersion
+        coefficients are returned unchanged if the module was created
+        without 'polar_h_fold'.
+
+        The polar hydrogens are found from the bonds set with
+        set_polar_h_bonds. Bond information is required when redistribution
+        is enabled.
+
+        Parameters
+        ----------
+
+        C6: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            The atomic dispersion coefficients in Hartree Bohr^6 (see
+            get_dispersion_coefficients).
+
+        atomic_numbers: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            Atomic numbers of QM atoms. Padded atoms have atomic number zero.
+
+        Returns
+        -------
+
+        result: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            The atomic dispersion coefficients in Hartree Bohr^6.
+        """
+        if self._polar_h_sqrt_fold.shape[0] == 0:
+            return C6
+
+        mask = atomic_numbers > 0
+        is_polar, partner = self._get_polar_h(atomic_numbers)
+
+        # The square root of the fraction kept by each polar hydrogen, which
+        # depends on the element of the atom it is bonded to.
+        z_x = _torch.gather(atomic_numbers, 1, partner)
+        is_partner = z_x.unsqueeze(-1) == self._polar_h_partners
+        sqrt_fold = (is_partner * self._polar_h_sqrt_fold.to(C6.dtype)).sum(dim=-1)
+
+        # Padded atoms have a zero dispersion coefficient, and so can atoms
+        # of the QM region. They are given a unit value, so that the square
+        # root has a finite gradient.
+        zeros = _torch.zeros_like(C6)
+        nonzero = mask & (C6 > 0)
+        sqrt_C6 = _torch.sqrt(_torch.where(nonzero, C6, _torch.ones_like(C6)))
+        sqrt_C6 = _torch.where(nonzero, sqrt_C6, zeros)
+
+        moved = _torch.where(is_polar, (1.0 - sqrt_fold) * sqrt_C6, zeros)
+        sqrt_C6 = _torch.where(is_polar, sqrt_fold * sqrt_C6, sqrt_C6)
+
+        return sqrt_C6.scatter_add(1, partner, moved) ** 2
 
     @staticmethod
     def get_parameters(
