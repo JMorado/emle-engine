@@ -103,6 +103,12 @@ class EMLECalculator:
         log_level="ERROR",
         log_file=None,
         save_settings=False,
+        dispersion_mode=None,
+        lj_sigma=None,
+        lj_epsilon=None,
+        lj_cutoff=None,
+        lj_switch_distance=None,
+        lj_long_range_correction=True,
     ):
         """
         Constructor
@@ -257,9 +263,9 @@ class EMLECalculator:
 
         qm_indices: list, str
             A list of atom indices for the QM region. This must be specified when
-            interpolating. Alternatively, a path to a file containing the indices
-            can be specified. The file should contain a single column with the
-            indices being zero-based.
+            interpolating, or when 'dispersion_mode' is "lj". Alternatively, a
+            path to a file containing the indices can be specified. The file
+            should contain a single column with the indices being zero-based.
 
         orca_path: str
             The path to the ORCA executable. This is required when using the ORCA
@@ -346,6 +352,65 @@ class EMLECalculator:
         save_settings: bool
             Whether to write a YAML file containing the settings used to initialise
             the calculator.
+
+        dispersion_mode: str
+            How the dispersion and exchange-repulsion interaction between the
+            QM and MM atoms is calculated. The Lennard-Jones options below are
+            only valid with "lj". None of these options are written to the
+            settings file, see 'save_settings'.
+
+            Options are:
+                None:
+                    The interaction is not calculated, i.e. it is left to
+                    the MD engine.
+                "lj":
+                    Lennard-Jones interaction with Lorentz-Berthelot combining
+                    rules, using parameters for the QM atoms that are derived
+                    from the dispersion coefficients and polarizabilities
+                    predicted by the EMLE model. This requires a model with
+                    dispersion parameters, 'qm_indices', 'lj_sigma',
+                    'lj_epsilon' and 'lj_cutoff'. The energy is added to the
+                    embedding energy. This is only available via the Sire
+                    interface and can't be used when the first backend is a
+                    Torch model, e.g. "torchani" or "mace". When
+                    interpolating, the MM end state uses the parameters of
+                    the QM atoms from 'lj_sigma' and 'lj_epsilon'. The MD
+                    engine must not compute the Lennard-Jones interaction
+                    between the QM and MM atoms itself. If the model has a
+                    'polar_h_fold' parameter, the bonds of the QM region
+                    are required, see set_polar_h_bonds.
+                    The QM region must consist of whole molecules.
+
+        lj_sigma: List, Tuple, numpy.ndarray, (N_ATOMS,)
+            Lennard-Jones sigma for all atoms in the system, including those
+            in the QM region, in Angstrom. The order must match that of the
+            atoms in the topology, i.e. the indices used by 'qm_indices' and
+            by the MD engine. The parameters of the QM region are those at
+            'qm_indices', which must be in the order in which the QM atoms
+            are passed to the calculator.
+
+        lj_epsilon: List, Tuple, numpy.ndarray, (N_ATOMS,)
+            Lennard-Jones epsilon for all atoms in the system, including
+            those in the QM region, in kJ/mol.
+
+        lj_cutoff: float
+            The cutoff distance for the Lennard-Jones interaction in
+            Angstrom. This should match the cutoff used by the MD engine and
+            must not be larger than the cutoff used to select the MM atoms
+            that are passed to the calculator.
+
+        lj_switch_distance: float
+            The distance in Angstrom at which the Lennard-Jones interaction
+            starts to be switched off, reaching zero at 'lj_cutoff'. If None,
+            the interaction is truncated at 'lj_cutoff'.
+
+        lj_long_range_correction: bool
+            Whether to add a long-range correction for the Lennard-Jones
+            interactions beyond the cutoff, which assumes a uniform density
+            of the MM atoms. The correction is added whenever a cell is
+            passed to the calculator. The Sire interface always passes one,
+            also for a system that isn't periodic, so this must be set to
+            False for such a system.
         """
 
         # Validate input.
@@ -526,6 +591,116 @@ class EMLECalculator:
             _logger.error(msg)
             raise TypeError(msg)
 
+        # Validate the Lennard-Jones options.
+        if dispersion_mode is not None:
+            if not isinstance(dispersion_mode, str):
+                msg = "'dispersion_mode' must be of type 'str'"
+                _logger.error(msg)
+                raise TypeError(msg)
+            # Strip whitespace and convert to lower case.
+            dispersion_mode = dispersion_mode.lower().replace(" ", "")
+            if dispersion_mode != "lj":
+                msg = "'dispersion_mode' must be None or 'lj'"
+                _logger.error(msg)
+                raise ValueError(msg)
+        self._dispersion_mode = dispersion_mode
+
+        if not isinstance(lj_long_range_correction, bool):
+            msg = "'lj_long_range_correction' must be of type 'bool'"
+            _logger.error(msg)
+            raise TypeError(msg)
+
+        # Keyword arguments for the EMLE models. These are empty unless the
+        # Lennard-Jones interaction is used.
+        emle_lj_kwargs = {}
+
+        if self._dispersion_mode is None:
+            for name, value in (
+                ("lj_sigma", lj_sigma),
+                ("lj_epsilon", lj_epsilon),
+                ("lj_cutoff", lj_cutoff),
+                ("lj_switch_distance", lj_switch_distance),
+            ):
+                if value is not None:
+                    msg = f"'{name}' requires 'dispersion_mode' to be 'lj'"
+                    _logger.error(msg)
+                    raise ValueError(msg)
+        else:
+            # The indices are needed to split the Lennard-Jones parameters
+            # into those of the QM region and those of the MM atoms.
+            if qm_indices is None:
+                msg = "'qm_indices' must be specified when 'dispersion_mode' is 'lj'"
+                _logger.error(msg)
+                raise ValueError(msg)
+
+            if lj_sigma is None or lj_epsilon is None:
+                msg = (
+                    "'lj_sigma' and 'lj_epsilon' must be specified when "
+                    "'dispersion_mode' is 'lj'"
+                )
+                _logger.error(msg)
+                raise ValueError(msg)
+
+            if lj_cutoff is None:
+                msg = "'lj_cutoff' must be specified when 'dispersion_mode' is 'lj'"
+                _logger.error(msg)
+                raise ValueError(msg)
+
+            try:
+                lj_sigma = _EMLE._to_lj_array(lj_sigma, "lj_sigma")
+                lj_epsilon = _EMLE._to_lj_array(lj_epsilon, "lj_epsilon")
+            except Exception as e:
+                _logger.error(str(e))
+                raise
+
+            if lj_sigma.shape != lj_epsilon.shape:
+                msg = "'lj_sigma' and 'lj_epsilon' must have the same length"
+                _logger.error(msg)
+                raise ValueError(msg)
+
+            # Make sure that the indices are within range.
+            num_atoms = len(lj_sigma)
+            idx_qm = _np.array(self._qm_indices, dtype=_np.int64)
+            if len(idx_qm) > 0 and (idx_qm.min() < 0 or idx_qm.max() >= num_atoms):
+                msg = (
+                    "'qm_indices' are out of range for 'lj_sigma' and "
+                    f"'lj_epsilon', which have {num_atoms} entries"
+                )
+                _logger.error(msg)
+                raise ValueError(msg)
+
+            # The MM charges and Lennard-Jones parameters of the QM region
+            # are used together, so there must be one charge per index.
+            if self._mm_charges is not None and len(self._mm_charges) != len(idx_qm):
+                msg = (
+                    f"The number of 'qm_indices' ({len(idx_qm)}) must match the "
+                    f"number of 'mm_charges' ({len(self._mm_charges)}) when "
+                    "'dispersion_mode' is 'lj'"
+                )
+                _logger.error(msg)
+                raise ValueError(msg)
+
+            # Store the parameters of all atoms. (Angstrom and Hartree.)
+            self._lj_sigma = lj_sigma
+            self._lj_epsilon = lj_epsilon / _HARTREE_TO_KJ_MOL
+
+            # Flag the atoms outside the QM region. The long-range correction
+            # uses the parameters of all of them.
+            is_mm = _np.ones(num_atoms, dtype=bool)
+            is_mm[idx_qm] = False
+            self._lj_is_mm = is_mm
+
+            emle_lj_kwargs = {
+                "dispersion_mode": self._dispersion_mode,
+                "mm_sigma": self._lj_sigma[idx_qm],
+                "mm_epsilon": self._lj_epsilon[idx_qm],
+                "lj_cutoff": lj_cutoff,
+                "lj_switch_distance": lj_switch_distance,
+            }
+            if lj_long_range_correction and _np.any(is_mm):
+                emle_lj_kwargs["lj_correction_sigma"] = self._lj_sigma[is_mm]
+                emle_lj_kwargs["lj_correction_epsilon"] = self._lj_epsilon[is_mm]
+
         # Create the EMLE model instance. With an 'emle-mace' base backend
         # alpha_mode is handled by MACEEMLEJoint, so the internal EMLE is fixed.
         _base_backend = backend[0] if isinstance(backend, (tuple, list)) else backend
@@ -539,6 +714,7 @@ class EMLECalculator:
             mm_charges=self._mm_charges,
             qm_charge=self._qm_charge,
             device=self._device,
+            **emle_lj_kwargs,
         )
 
         # Validate the backend(s).
@@ -887,6 +1063,21 @@ class EMLECalculator:
                 # Append the backend to the list.
                 self._backends.append(b)
 
+        # The Lennard-Jones energy can't be added to a Torch base backend,
+        # since this computes the embedding energy itself.
+        if (
+            self._dispersion_mode is not None
+            and len(self._backends) > 0
+            and isinstance(self._backends[0], _torch.nn.Module)
+        ):
+            msg = (
+                "'dispersion_mode' can't be used when the first backend is a "
+                f"Torch model ('{self._backend[0]}'). Use 'backend=None' or a "
+                "backend that isn't a Torch model."
+            )
+            _logger.error(msg)
+            raise ValueError(msg)
+
         # The Torch and external backends have no inputs.
         for b in self._backends:
             if isinstance(b, _torch.nn.Module):
@@ -983,6 +1174,7 @@ class EMLECalculator:
                 method="mm",
                 mm_charges=self._mm_charges,
                 device=self._device,
+                **emle_lj_kwargs,
             )
 
         else:
@@ -1269,6 +1461,7 @@ class EMLECalculator:
         charge=0,
         mult=1,
         state=0,
+        idx_mm=None,
     ):
         """
         Calculate the energy and gradients.
@@ -1303,6 +1496,13 @@ class EMLECalculator:
         state: int
             The electronic state index (0 is the ground state).
 
+        idx_mm: numpy.ndarray, (N_MM_ATOMS)
+            The indices of the MM atoms in the system. These are required
+            when 'dispersion_mode' is "lj" and are used to look up the
+            Lennard-Jones parameters of the MM atoms. There can be fewer
+            indices than MM charges, in which case the remaining charges,
+            e.g. virtual charges, have no Lennard-Jones interaction.
+
         Returns
         -------
 
@@ -1328,6 +1528,49 @@ class EMLECalculator:
             charges_mm_pad = num_pad * [0.0]
             xyz_mm = _np.append(xyz_mm, xyz_mm_pad, axis=0)
             charges_mm = _np.append(charges_mm, charges_mm_pad)
+
+        # Get the Lennard-Jones parameters of the MM atoms. Charges without an
+        # index and padded atoms have zero epsilon, so they don't interact.
+        lj_kwargs = {}
+        if self._dispersion_mode is not None:
+            if idx_mm is None:
+                msg = (
+                    "The indices of the MM atoms are required when "
+                    "'dispersion_mode' is 'lj'. These are only available "
+                    "via the Sire interface."
+                )
+                _logger.error(msg)
+                raise RuntimeError(msg)
+            # The model derives the parameters of every atom of the QM region
+            # that it is passed and can't exclude interactions, so there
+            # must be no atoms other than those in 'qm_indices'.
+            if len(atomic_numbers) != len(self._qm_indices):
+                msg = (
+                    f"The number of atoms in the QM region ({len(atomic_numbers)}) "
+                    f"doesn't match the number of 'qm_indices' "
+                    f"({len(self._qm_indices)}). Link atoms aren't supported "
+                    "when 'dispersion_mode' is 'lj'."
+                )
+                _logger.error(msg)
+                raise RuntimeError(msg)
+
+            idx_mm = _np.array(idx_mm, dtype=_np.int64)
+            if not _np.all(self._lj_is_mm[idx_mm]):
+                msg = "The indices of the MM atoms contain atoms of the QM region"
+                _logger.error(msg)
+                raise RuntimeError(msg)
+            sigma_mm = _np.zeros(len(charges_mm))
+            epsilon_mm = _np.zeros(len(charges_mm))
+            sigma_mm[: len(idx_mm)] = self._lj_sigma[idx_mm]
+            epsilon_mm[: len(idx_mm)] = self._lj_epsilon[idx_mm]
+            lj_kwargs = {
+                "sigma_mm": _torch.tensor(
+                    sigma_mm, dtype=_torch.float32, device=self._device
+                ),
+                "epsilon_mm": _torch.tensor(
+                    epsilon_mm, dtype=_torch.float32, device=self._device
+                ),
+            }
 
         # First try to use the specified backend to compute in vacuo
         # energies and (optionally) gradients.
@@ -1447,9 +1690,15 @@ class EMLECalculator:
         # Compute embedding energy and gradients.
         if base_model is None:
             try:
-                if len(xyz_mm) > 0:
+                if len(xyz_mm) > 0 or self._dispersion_mode is not None:
                     E = self._emle(
-                        atomic_numbers, charges_mm, xyz_qm, xyz_mm, cell, charge
+                        atomic_numbers,
+                        charges_mm,
+                        xyz_qm,
+                        xyz_mm,
+                        cell,
+                        charge,
+                        **lj_kwargs,
                     )
                     dE_dxyz_qm, dE_dxyz_mm, dE_dcharges_mm = _torch.autograd.grad(
                         E.sum(), (xyz_qm, xyz_mm, charges_mm), allow_unused=allow_unused
@@ -1538,7 +1787,9 @@ class EMLECalculator:
                 E_mm_qm_vac, grad_mm_qm_vac = 0.0, _np.zeros_like(xyz_qm_np)
 
             # Compute the embedding contributions.
-            E = self._emle_mm(atomic_numbers, charges_mm, xyz_qm, xyz_mm, cell, charge)
+            E = self._emle_mm(
+                atomic_numbers, charges_mm, xyz_qm, xyz_mm, cell, charge, **lj_kwargs
+            )
             dE_dxyz_qm, dE_dxyz_mm, dE_dcharges_mm_mm = _torch.autograd.grad(
                 E.sum(), (xyz_qm, xyz_mm, charges_mm), allow_unused=allow_unused
             )
@@ -1693,6 +1944,28 @@ class EMLECalculator:
             raise ValueError(msg)
         self._electronic_state = state
 
+    def set_polar_h_bonds(self, bonds):
+        """
+        Set the bonds of the QM region, which are used to find the polar
+        hydrogens when the model has a 'polar_h_fold' parameter and
+        'dispersion_mode' is "lj". An empty list means there are no bonds.
+        This does nothing if 'dispersion_mode' is None.
+
+        Parameters
+        ----------
+
+        bonds: List[Tuple[int, int]], numpy.ndarray, torch.Tensor (N_BONDS, 2)
+            The indices of the atoms of each bond. These are zero-based
+            indices within the QM region, in the order in which the QM atoms
+            are passed to the calculator, i.e. positions in 'qm_indices' and
+            not indices of the atoms in the system.
+        """
+        try:
+            self._emle.set_polar_h_bonds(bonds)
+        except Exception as e:
+            _logger.error(str(e))
+            raise
+
     def _sire_callback(
         self, atomic_numbers, charges_mm, xyz_qm, xyz_mm, cell=None, idx_mm=None
     ):
@@ -1775,6 +2048,7 @@ class EMLECalculator:
                 charge=self._qm_charge,
                 mult=self._mult,
                 state=self._electronic_state,
+                idx_mm=idx_mm,
             )
         )
 
