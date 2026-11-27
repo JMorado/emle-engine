@@ -25,11 +25,13 @@ from ._utils import (
     _warn_box_too_small,
 )
 from .interactions import Electrostatics as _Electrostatics
+from .interactions import LennardJones as _LennardJones
 
 
 class EMLE(_torch.nn.Module):
     """
-    Torch model for predicting static and induced EMLE energy components.
+    Torch model for predicting static and induced EMLE energy components,
+    and optionally the Lennard-Jones energy between the QM and MM atoms.
     """
 
     # Class attributes.
@@ -59,6 +61,13 @@ class EMLE(_torch.nn.Module):
         create_aev_calculator=True,
         dense_aev=False,
         use_fused_ops=False,
+        dispersion_mode=None,
+        mm_sigma=None,
+        mm_epsilon=None,
+        lj_cutoff=None,
+        lj_switch_distance=None,
+        lj_correction_sigma=None,
+        lj_correction_epsilon=None,
     ):
         """
         Constructor.
@@ -147,6 +156,58 @@ class EMLE(_torch.nn.Module):
             compiler and, for CUDA, a CUDA toolkit (CUDA_HOME). Only first
             derivatives are supported. A scripted model that uses them can
             only be loaded in a Python process that has loaded them.
+
+        dispersion_mode: str
+            How the dispersion and exchange-repulsion interaction between the
+            QM and MM atoms is calculated. The Lennard-Jones options below are
+            only valid with "lj".
+
+            Options are:
+                None:
+                    The interaction is not calculated.
+                "lj":
+                    Lennard-Jones interaction with Lorentz-Berthelot combining
+                    rules. The parameters of the QM atoms are derived from
+                    their predicted dispersion coefficients and
+                    polarizabilities, which requires a model with dispersion
+                    parameters ('c6_Z' and 'c6_ref'). For the 'mm' method,
+                    'mm_sigma' and 'mm_epsilon' are used instead. The
+                    parameters of the MM atoms are passed to the forward
+                    method, which then returns the Lennard-Jones energy as a
+                    third component.
+
+        mm_sigma: List[float], Tuple[float], numpy.ndarray, torch.Tensor
+            Lennard-Jones sigma for atoms in the QM region in Angstrom, the
+            counterpart of 'mm_charges'. This is required if 'dispersion_mode'
+            is "lj" and the 'mm' method is specified. It is not used by the
+            other methods, and is not allowed if 'dispersion_mode' is None.
+
+        mm_epsilon: List[float], Tuple[float], numpy.ndarray, torch.Tensor
+            Lennard-Jones epsilon for atoms in the QM region in Hartree, the
+            counterpart of 'mm_charges'. This is required if 'dispersion_mode'
+            is "lj" and the 'mm' method is specified. It is not used by the
+            other methods, and is not allowed if 'dispersion_mode' is None.
+
+        lj_cutoff: float
+            The cutoff distance for the Lennard-Jones interaction in
+            Angstrom. If None, all pairs of QM and MM atoms passed to the
+            forward method contribute.
+
+        lj_switch_distance: float
+            The distance in Angstrom at which the Lennard-Jones interaction
+            starts to be switched off, reaching zero at 'lj_cutoff'. If None,
+            the interaction is truncated at 'lj_cutoff'. Requires 'lj_cutoff'.
+
+        lj_correction_sigma: List[float], Tuple[float], numpy.ndarray, torch.Tensor
+            Lennard-Jones sigma, in Angstrom, of all MM atoms of the system,
+            i.e. excluding the QM region. If specified, a long-range
+            correction for the interactions beyond the cutoff is added to the
+            Lennard-Jones energy whenever a cell is passed to the forward
+            method. Requires 'lj_cutoff' and 'lj_correction_epsilon'.
+
+        lj_correction_epsilon: List[float], Tuple[float], numpy.ndarray, torch.Tensor
+            Lennard-Jones epsilon, in Hartree, of all MM atoms of the system,
+            i.e. excluding the QM region.
         """
 
         # Call the base class constructor.
@@ -182,6 +243,41 @@ class EMLE(_torch.nn.Module):
                 raise ValueError("'mm_charges' must be of type 'numpy.float64'")
             if mm_charges.ndim != 1:
                 raise ValueError("'mm_charges' must be a 1D array")
+
+        if dispersion_mode is not None:
+            if not isinstance(dispersion_mode, str):
+                raise TypeError("'dispersion_mode' must be of type 'str'")
+            dispersion_mode = dispersion_mode.lower().replace(" ", "")
+            if dispersion_mode != "lj":
+                raise ValueError("'dispersion_mode' must be None or 'lj'")
+
+        if dispersion_mode is None:
+            for name, value in (
+                ("mm_sigma", mm_sigma),
+                ("mm_epsilon", mm_epsilon),
+                ("lj_cutoff", lj_cutoff),
+                ("lj_switch_distance", lj_switch_distance),
+                ("lj_correction_sigma", lj_correction_sigma),
+                ("lj_correction_epsilon", lj_correction_epsilon),
+            ):
+                if value is not None:
+                    raise ValueError(f"'{name}' requires 'dispersion_mode' to be 'lj'")
+        elif method == "mm":
+            if mm_sigma is None or mm_epsilon is None:
+                raise ValueError(
+                    "'mm_sigma' and 'mm_epsilon' must be provided for the "
+                    "'mm' method when 'dispersion_mode' is 'lj'"
+                )
+            mm_sigma = self._to_lj_array(mm_sigma, "mm_sigma")
+            mm_epsilon = self._to_lj_array(mm_epsilon, "mm_epsilon")
+            if (
+                mm_sigma.shape != mm_charges.shape
+                or mm_epsilon.shape != mm_charges.shape
+            ):
+                raise ValueError(
+                    "'mm_sigma' and 'mm_epsilon' must have the same length as "
+                    "'mm_charges'"
+                )
 
         if switch_width is None:
             raise TypeError("'switch_width' must be of type 'float'")
@@ -242,6 +338,18 @@ class EMLE(_torch.nn.Module):
         except:
             raise IOError(f"Unable to load model parameters from: '{model}'")
 
+        if dispersion_mode == "lj" and method != "mm":
+            if "c6_Z" not in params or "c6_ref" not in params:
+                raise ValueError(
+                    "'dispersion_mode' is 'lj' but the model has no dispersion "
+                    "parameters ('c6_Z' and 'c6_ref')"
+                )
+            if "polar_h_fold" in params:
+                raise ValueError(
+                    "The model has a 'polar_h_fold' parameter. The polar "
+                    "hydrogen fold is not supported"
+                )
+
         q_core = _torch.tensor(params["q_core"], dtype=dtype, device=device)
         aev_mask = _torch.tensor(params["aev_mask"], dtype=_torch.bool, device=device)
         n_ref = _torch.tensor(params["n_ref"], dtype=_torch.int64, device=device)
@@ -285,8 +393,19 @@ class EMLE(_torch.nn.Module):
         # Store the current device.
         self._device = device
 
+        # The MM Lennard-Jones parameters of the QM atoms, in Angstrom and
+        # Hartree. These are only stored if they are used.
+        if dispersion_mode == "lj" and method == "mm":
+            mm_sigma = _torch.tensor(mm_sigma, dtype=dtype, device=device)
+            mm_epsilon = _torch.tensor(mm_epsilon, dtype=dtype, device=device)
+        else:
+            mm_sigma = None
+            mm_epsilon = None
+
         # Register constants as buffers.
         self.register_buffer("_q_core_mm", q_core_mm)
+        self.register_buffer("_mm_sigma", mm_sigma)
+        self.register_buffer("_mm_epsilon", mm_epsilon)
 
         if not isinstance(create_aev_calculator, bool):
             raise TypeError("'create_aev_calculator' must be of type 'bool'")
@@ -321,6 +440,8 @@ class EMLE(_torch.nn.Module):
         self._charges_mm = _torch.empty(0, dtype=dtype, device=device)
         self._xyz_qm = _torch.empty(0, 3, dtype=dtype, device=device)
         self._xyz_mm = _torch.empty(0, 3, dtype=dtype, device=device)
+        self._sigma_mm = _torch.empty(0, dtype=dtype, device=device)
+        self._epsilon_mm = _torch.empty(0, dtype=dtype, device=device)
 
         # Create the base EMLE model.
         self._emle_base = _EMLEBase(
@@ -339,6 +460,28 @@ class EMLE(_torch.nn.Module):
         self._electrostatics = _Electrostatics(
             method=self._method, use_fused_ops=self._use_fused_ops
         )
+
+        # Create the Lennard-Jones interaction, which works in atomic units.
+        if dispersion_mode == "lj":
+            ANGSTROM_TO_BOHR = 1.8897261258369282
+            if lj_cutoff is not None:
+                lj_cutoff = lj_cutoff * ANGSTROM_TO_BOHR
+            if lj_switch_distance is not None:
+                lj_switch_distance = lj_switch_distance * ANGSTROM_TO_BOHR
+            if lj_correction_sigma is not None:
+                lj_correction_sigma = (
+                    self._to_lj_array(lj_correction_sigma, "lj_correction_sigma")
+                    * ANGSTROM_TO_BOHR
+                )
+            self._lj = _LennardJones(
+                cutoff=lj_cutoff,
+                switch_distance=lj_switch_distance,
+                sigma_env=lj_correction_sigma,
+                epsilon_env=lj_correction_epsilon,
+                dtype=dtype,
+            ).to(device)
+        else:
+            self._lj = None
 
     @property
     def cutoff(self):
@@ -402,11 +545,44 @@ class EMLE(_torch.nn.Module):
                 _warn_box_too_small()
                 self._box_warned = True
 
+    @staticmethod
+    def _to_lj_array(values, name):
+        """
+        Internal method, converts Lennard-Jones parameters passed to the
+        constructor to a one-dimensional NumPy array.
+
+        Parameters
+        ----------
+
+        values: List[float], Tuple[float], numpy.ndarray, torch.Tensor
+            The Lennard-Jones parameters.
+
+        name: str
+            The name of the argument, used in error messages.
+
+        Returns
+        -------
+
+        result: numpy.ndarray
+            The parameters as an array of type numpy.float64.
+        """
+        if isinstance(values, _torch.Tensor):
+            values = values.detach().cpu().numpy()
+        values = _np.array(values, dtype=_np.float64)
+        if values.ndim != 1:
+            raise ValueError(f"'{name}' must be a 1D array")
+        return values
+
     def to(self, *args, **kwargs):
         """
         Performs Tensor dtype and/or device conversion on the model.
         """
         self._q_core_mm = self._q_core_mm.to(*args, **kwargs)
+        if self._mm_sigma is not None and self._mm_epsilon is not None:
+            self._mm_sigma = self._mm_sigma.to(*args, **kwargs)
+            self._mm_epsilon = self._mm_epsilon.to(*args, **kwargs)
+        if self._lj is not None:
+            self._lj = self._lj.to(*args, **kwargs)
         self._emle_base = self._emle_base.to(*args, **kwargs)
 
         # Check for a device type in args and update the device attribute.
@@ -422,6 +598,11 @@ class EMLE(_torch.nn.Module):
         Move all model parameters and buffers to CUDA memory.
         """
         self._q_core_mm = self._q_core_mm.cuda(**kwargs)
+        if self._mm_sigma is not None and self._mm_epsilon is not None:
+            self._mm_sigma = self._mm_sigma.cuda(**kwargs)
+            self._mm_epsilon = self._mm_epsilon.cuda(**kwargs)
+        if self._lj is not None:
+            self._lj = self._lj.cuda(**kwargs)
         self._emle_base = self._emle_base.cuda(**kwargs)
 
         # Update the device attribute.
@@ -434,6 +615,11 @@ class EMLE(_torch.nn.Module):
         Move all model parameters and buffers to CPU memory.
         """
         self._q_core_mm = self._q_core_mm.cpu(**kwargs)
+        if self._mm_sigma is not None and self._mm_epsilon is not None:
+            self._mm_sigma = self._mm_sigma.cpu(**kwargs)
+            self._mm_epsilon = self._mm_epsilon.cpu(**kwargs)
+        if self._lj is not None:
+            self._lj = self._lj.cpu(**kwargs)
         self._emle_base = self._emle_base.cpu()
 
         # Update the device attribute.
@@ -446,6 +632,11 @@ class EMLE(_torch.nn.Module):
         Casts all floating point model parameters and buffers to float64 precision.
         """
         self._q_core_mm = self._q_core_mm.double()
+        if self._mm_sigma is not None and self._mm_epsilon is not None:
+            self._mm_sigma = self._mm_sigma.double()
+            self._mm_epsilon = self._mm_epsilon.double()
+        if self._lj is not None:
+            self._lj = self._lj.double()
         self._emle_base = self._emle_base.double()
         return self
 
@@ -454,6 +645,11 @@ class EMLE(_torch.nn.Module):
         Casts all floating point model parameters and buffers to float32 precision.
         """
         self._q_core_mm = self._q_core_mm.float()
+        if self._mm_sigma is not None and self._mm_epsilon is not None:
+            self._mm_sigma = self._mm_sigma.float()
+            self._mm_epsilon = self._mm_epsilon.float()
+        if self._lj is not None:
+            self._lj = self._lj.float()
         self._emle_base = self._emle_base.float()
         return self
 
@@ -468,9 +664,12 @@ class EMLE(_torch.nn.Module):
         external_params: Optional[Dict[str, Tensor]] = None,
         preprocess: bool = False,
         use_switching_function: bool = False,
+        sigma_mm: Optional[Tensor] = None,
+        epsilon_mm: Optional[Tensor] = None,
     ) -> Tensor:
         """
-        Computes the static and induced EMLE energy components.
+        Computes the static and induced EMLE energy components, and the
+        Lennard-Jones energy if 'dispersion_mode' is "lj".
 
         Parameters
         ----------
@@ -539,11 +738,28 @@ class EMLE(_torch.nn.Module):
             function.
             Requires 'cutoff' to have been set when the model was created.
 
+        sigma_mm: torch.Tensor (N_MM_ATOMS,) or (BATCH, N_MM_ATOMS)
+            Lennard-Jones sigma of the MM atoms in Angstrom, in the order of
+            'charges_mm'. Required if 'dispersion_mode' is "lj", and not
+            allowed otherwise.
+
+        epsilon_mm: torch.Tensor (N_MM_ATOMS,) or (BATCH, N_MM_ATOMS)
+            Lennard-Jones epsilon of the MM atoms in Hartree, in the order of
+            'charges_mm'. MM atoms with a zero epsilon, e.g. virtual sites
+            and padding, have no Lennard-Jones interaction. Required if
+            'dispersion_mode' is "lj", and not allowed otherwise.
+
         Returns
         -------
 
         result: torch.Tensor (2,) or (2, BATCH)
-            The static and induced EMLE energy components in Hartree.
+            The static and induced EMLE energy components in Hartree. If
+            'dispersion_mode' is "lj", the shape is (3,) or (3, BATCH) and
+            the third component is the Lennard-Jones energy between the QM
+            and MM atoms in Hartree, including the long-range correction if
+            it was requested and 'cell' is passed. The correction depends
+            on the full environment, including when the local MM list is
+            empty.
         """
         # Store the inputs as internal attributes.
         self._atomic_numbers = atomic_numbers
@@ -559,6 +775,36 @@ class EMLE(_torch.nn.Module):
             self._xyz_mm = self._xyz_mm.unsqueeze(0)
 
         batch_size = self._atomic_numbers.shape[0]
+
+        # Check and store the Lennard-Jones parameters of the MM atoms.
+        if self._lj is not None:
+            if sigma_mm is None or epsilon_mm is None:
+                raise ValueError(
+                    "'sigma_mm' and 'epsilon_mm' are required when "
+                    "'dispersion_mode' is 'lj'"
+                )
+            if external_params is not None:
+                raise ValueError(
+                    "'external_params' cannot be used when 'dispersion_mode' is 'lj'"
+                )
+            if sigma_mm.ndim == 1:
+                sigma_mm = sigma_mm.unsqueeze(0)
+            if epsilon_mm.ndim == 1:
+                epsilon_mm = epsilon_mm.unsqueeze(0)
+            if (
+                sigma_mm.shape != self._charges_mm.shape
+                or epsilon_mm.shape != self._charges_mm.shape
+            ):
+                raise ValueError(
+                    "'sigma_mm' and 'epsilon_mm' must have the same shape as "
+                    "'charges_mm'"
+                )
+            self._sigma_mm = sigma_mm
+            self._epsilon_mm = epsilon_mm
+        elif sigma_mm is not None or epsilon_mm is not None:
+            raise ValueError(
+                "'sigma_mm' and 'epsilon_mm' require 'dispersion_mode' to be 'lj'"
+            )
 
         # Ensure cell is a tensor and expand it to the batch size.
         if cell is not None:
@@ -599,17 +845,29 @@ class EMLE(_torch.nn.Module):
             elif qm_charge.shape[0] != batch_size:
                 raise ValueError("'qm_charge' must have one charge per batch element")
 
-        # If there are no point charges, return zeros.
+        # If there are no point charges, return zeros. The long-range
+        # correction to the Lennard-Jones energy doesn't depend on the MM
+        # atoms that are passed, so it is added without them. The energies
+        # are then kept connected to the inputs for autograd.
+        empty_energy: Optional[Tensor] = None
         if xyz_mm.shape[1] == 0:
-            return _torch.zeros(
-                2, batch_size, dtype=self._xyz_qm.dtype, device=self._xyz_qm.device
-            )
+            if self._lj is None:
+                return _torch.zeros(
+                    2, batch_size, dtype=self._xyz_qm.dtype, device=self._xyz_qm.device
+                )
+            empty_energy = self._xyz_mm.sum(dim=(1, 2)) + self._charges_mm.sum(dim=1)
+            empty_energy = empty_energy.to(dtype=self._xyz_qm.dtype)
+            empty_energy = empty_energy + self._xyz_qm.sum(dim=(1, 2)) * 0.0
+            if cell is None or self._lj._sigma_env.numel() == 0:
+                return empty_energy.unsqueeze(0).expand(3, -1)
 
         ANGSTROM_TO_BOHR = 1.8897261258369282
         # Get the parameters from the base model:
         #    valence widths, core charges, valence charges, A_thole tensor
         # These are returned as batched tensors, so we need to extract the
         # first element of each.
+        c6: Optional[Tensor] = None
+        sigma_scale: Optional[Tensor] = None
         if external_params is not None:
             s = external_params["s"]
             q_core = external_params["q_core"]
@@ -633,11 +891,21 @@ class EMLE(_torch.nn.Module):
                 r_data, s, q_val, k, external_params["a_Thole"]
             )
         else:
-            s, q_core, q_val, A_thole = self._emle_base(
-                self._atomic_numbers,
-                self._xyz_qm,
-                qm_charge,
-            )
+            if self._lj is not None and self._method != "mm":
+                # Also get the dispersion parameters:
+                #    XDM moments, radius scaling factors
+                s, q_core, q_val, A_thole, c6, sigma_scale = self._emle_base._forward(
+                    self._atomic_numbers,
+                    self._xyz_qm,
+                    qm_charge,
+                    True,
+                )
+            else:
+                s, q_core, q_val, A_thole = self._emle_base(
+                    self._atomic_numbers,
+                    self._xyz_qm,
+                    qm_charge,
+                )
             mu = None
             theta = None
 
@@ -653,17 +921,107 @@ class EMLE(_torch.nn.Module):
             )
 
         # Compute the static and induced energies.
-        E_static, E_ind = self._electrostatics(
-            xyz_qm_bohr,
-            xyz_mm_bohr,
-            self._charges_mm,
-            s,
-            q_core,
-            q_val,
-            A_thole,
-            self._atomic_numbers > 0,
-            mu,
-            theta,
+        if empty_energy is not None:
+            E_static, E_ind = empty_energy, empty_energy
+        else:
+            E_static, E_ind = self._electrostatics(
+                xyz_qm_bohr,
+                xyz_mm_bohr,
+                self._charges_mm,
+                s,
+                q_core,
+                q_val,
+                A_thole,
+                self._atomic_numbers > 0,
+                mu,
+                theta,
+            )
+
+        if self._lj is None:
+            return _torch.stack((E_static, E_ind), dim=0)
+
+        # Convert the cell to Bohr for the long-range correction.
+        cell_bohr: Optional[Tensor] = None
+        if cell is not None:
+            cell_bohr = cell * ANGSTROM_TO_BOHR
+
+        # Compute the Lennard-Jones energy.
+        E_lj = self._get_lj_energy(
+            c6, sigma_scale, A_thole, xyz_qm_bohr, xyz_mm_bohr, cell_bohr
         )
 
-        return _torch.stack((E_static, E_ind), dim=0)
+        return _torch.stack((E_static, E_ind, E_lj), dim=0)
+
+    def _get_lj_energy(
+        self,
+        c6: Optional[Tensor],
+        sigma_scale: Optional[Tensor],
+        A_thole: Tensor,
+        xyz_qm_bohr: Tensor,
+        xyz_mm_bohr: Tensor,
+        cell: Optional[Tensor],
+    ) -> Tensor:
+        """
+        Internal method, computes the Lennard-Jones energy between the QM and
+        MM atoms of the current inputs to the forward method. Only called if
+        'dispersion_mode' is "lj".
+
+        Parameters
+        ----------
+
+        c6: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            The XDM moments predicted by the base model, or None to use the
+            MM Lennard-Jones parameters of the QM atoms ('mm' method).
+
+        sigma_scale: torch.Tensor (N_BATCH, N_QM_ATOMS)
+            The radius scaling factors predicted by the base model, or None.
+
+        A_thole: torch.Tensor (N_BATCH, N_QM_ATOMS * 3, N_QM_ATOMS * 3)
+            The A matrix for induced dipoles prediction.
+
+        xyz_qm_bohr: torch.Tensor (N_BATCH, N_QM_ATOMS, 3)
+            Positions of QM atoms in Bohr.
+
+        xyz_mm_bohr: torch.Tensor (N_BATCH, N_MM_ATOMS, 3)
+            Positions of MM atoms in Bohr.
+
+        cell: torch.Tensor (N_BATCH, 3, 3)
+            The simulation cell vectors in Bohr, or None.
+
+        Returns
+        -------
+
+        result: torch.Tensor (N_BATCH,)
+            The Lennard-Jones energy in Hartree.
+        """
+        ANGSTROM_TO_BOHR = 1.8897261258369282
+        batch_size = self._atomic_numbers.shape[0]
+        mask = self._atomic_numbers > 0
+        mm_sigma = self._mm_sigma
+        mm_epsilon = self._mm_epsilon
+
+        if c6 is not None and sigma_scale is not None:
+            # Derive the Lennard-Jones parameters of the QM atoms from their
+            # predicted properties.
+            alpha = self._emle_base.get_isotropic_polarizabilities_thole(A_thole, mask)
+            C6 = self._lj.get_dispersion_coefficients(c6, alpha)
+            sigma_qm, epsilon_qm = self._lj.get_parameters(C6, alpha, sigma_scale, mask)
+        elif mm_sigma is not None and mm_epsilon is not None:
+            # Use the MM Lennard-Jones parameters of the QM atoms.
+            sigma_qm = mm_sigma.expand(batch_size, -1) * ANGSTROM_TO_BOHR
+            epsilon_qm = mm_epsilon.expand(batch_size, -1)
+        else:
+            raise ValueError(
+                "The Lennard-Jones parameters of the QM atoms are not available"
+            )
+
+        return self._lj(
+            xyz_qm_bohr,
+            xyz_mm_bohr,
+            sigma_qm,
+            epsilon_qm,
+            self._sigma_mm * ANGSTROM_TO_BOHR,
+            self._epsilon_mm,
+            mask,
+            cell,
+        )

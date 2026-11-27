@@ -2458,3 +2458,654 @@ def test_emle_dispersion_model_composite(
     assert torch.allclose(
         composite(atomic_numbers, charges_mm, xyz_qm, xyz_mm), reference
     )
+
+
+def _lj_qm_parameters(model, atomic_numbers, xyz_qm):
+    """
+    The Lennard-Jones parameters of the QM atoms of one system, in Bohr and
+    Hartree, evaluated with NumPy from the properties predicted by the base
+    model.
+    """
+    base = model._emle_base
+    atomic_numbers = atomic_numbers.unsqueeze(0)
+    xyz_qm = xyz_qm.unsqueeze(0)
+    q_total = torch.zeros(1, dtype=xyz_qm.dtype)
+
+    moment, sigma_scale = base.get_dispersion_parameters(atomic_numbers, xyz_qm)
+    A_thole = base(atomic_numbers, xyz_qm, q_total)[3]
+    alpha = base.get_isotropic_polarizabilities_thole(A_thole)
+    moment, sigma_scale, alpha = (
+        x[0].detach().numpy() for x in (moment, sigma_scale, alpha)
+    )
+
+    C6 = 0.5 * moment * alpha
+    rmin = 2.0 * 2.54 * alpha ** (1.0 / 7.0) * sigma_scale
+    return rmin / 2.0 ** (1.0 / 6.0), C6 / (2.0 * rmin**6)
+
+
+def _lj_reference(
+    sigma_qm,
+    epsilon_qm,
+    xyz_qm,
+    xyz_mm,
+    sigma_mm,
+    epsilon_mm,
+    cutoff=None,
+    switch_distance=None,
+    cell=None,
+    sigma_env=None,
+    epsilon_env=None,
+):
+    """
+    The Lennard-Jones energy of one system in Hartree, evaluated with the
+    LennardJones module, which is tested on its own. The parameters of the
+    QM atoms are in Bohr and Hartree, all other lengths are in Angstrom.
+    """
+    from emle.models.interactions import LennardJones
+
+    ANGSTROM_TO_BOHR = 1.8897261258369282
+
+    def tensor(x, scale=1.0):
+        x = torch.as_tensor(numpy.asarray(x), dtype=torch.float64)
+        return (scale * x).unsqueeze(0)
+
+    module = LennardJones(
+        cutoff=None if cutoff is None else cutoff * ANGSTROM_TO_BOHR,
+        switch_distance=(
+            None if switch_distance is None else switch_distance * ANGSTROM_TO_BOHR
+        ),
+        sigma_env=None if sigma_env is None else tensor(sigma_env, ANGSTROM_TO_BOHR)[0],
+        epsilon_env=None if epsilon_env is None else tensor(epsilon_env)[0],
+        dtype=torch.float64,
+    )
+    sigma_qm = tensor(sigma_qm)
+    energy = module(
+        tensor(xyz_qm, ANGSTROM_TO_BOHR),
+        tensor(xyz_mm, ANGSTROM_TO_BOHR),
+        sigma_qm,
+        tensor(epsilon_qm),
+        tensor(sigma_mm, ANGSTROM_TO_BOHR),
+        tensor(epsilon_mm),
+        torch.ones_like(sigma_qm, dtype=torch.bool),
+        None if cell is None else tensor(cell, ANGSTROM_TO_BOHR),
+    )
+
+    return energy.item()
+
+
+@pytest.mark.parametrize("alpha_mode", ["fixed", "flexible"])
+def test_emle_lj(alpha_mode, dispersion_model):
+    """
+    Check the Lennard-Jones energy of the EMLE model against an evaluation
+    from the predicted atomic properties, with and without a cutoff, a
+    switching function and the long-range correction, for single and
+    zero-padded batched inputs, and that the static and induced energies are
+    not changed. Also check that it is computed from the re-imaged positions
+    when the inputs are pre-processed.
+    """
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    kwargs = dict(alpha_mode=alpha_mode, device=torch.device("cpu"))
+    kwargs["dtype"] = torch.float64
+
+    # Without a dispersion mode, the model returns two components.
+    reference = EMLE(model=dispersion_model[0], dispersion_mode=None, **kwargs)
+    assert reference._lj is None
+    E_ref = reference(atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    assert E_ref.shape == (2, 1)
+
+    # With and without radius scaling factors in the model.
+    for path in dispersion_model:
+        model = EMLE(model=path, dispersion_mode="lj", **kwargs)
+        E = model(
+            atomic_numbers,
+            charges_mm,
+            xyz_qm,
+            xyz_mm,
+            sigma_mm=sigma_mm,
+            epsilon_mm=epsilon_mm,
+        )
+        assert E.shape == (3, 1)
+        assert torch.allclose(E[:2], E_ref, rtol=1e-12, atol=1e-14)
+        E_lj = _lj_reference(
+            *_lj_qm_parameters(model, atomic_numbers, xyz_qm),
+            xyz_qm,
+            xyz_mm,
+            sigma_mm,
+            epsilon_mm,
+        )
+        assert abs(E[2, 0].item() - E_lj) < 1e-10 * abs(E_lj)
+
+    # The radius scaling factors of the model change the energy.
+    model = EMLE(model=dispersion_model[0], dispersion_mode="lj", **kwargs)
+    sigma_qm, epsilon_qm = _lj_qm_parameters(model, atomic_numbers, xyz_qm)
+    args = (sigma_qm, epsilon_qm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm)
+    E_full = _lj_reference(*args)
+    assert abs(E_full - E_lj) > 1e-3 * abs(E_lj)
+
+    # A batch of the molecule and a zero-padded fragment of it.
+    atomic_numbers_batch, xyz_qm_batch = _padded_qm_batch()
+    batch = (
+        atomic_numbers_batch,
+        charges_mm.repeat(2, 1),
+        xyz_qm_batch,
+        xyz_mm.repeat(2, 1, 1),
+    )
+    E = model(
+        *batch, sigma_mm=sigma_mm.repeat(2, 1), epsilon_mm=epsilon_mm.repeat(2, 1)
+    )
+    assert E.shape == (3, 2)
+    assert torch.allclose(E[:2], reference(*batch), rtol=1e-12, atol=1e-14)
+    assert abs(E[2, 0].item() - E_full) < 1e-10 * abs(E_full)
+    E_lj = _lj_reference(
+        *_lj_qm_parameters(model, atomic_numbers[:15], xyz_qm[:15]),
+        xyz_qm[:15],
+        xyz_mm,
+        sigma_mm,
+        epsilon_mm,
+    )
+    assert abs(E[2, 1].item() - E_lj) < 1e-10 * abs(E_lj)
+
+    # Cutoff, switching function and long-range correction. The correction
+    # is only added if a cell is passed.
+    cell = 35.0 * torch.eye(3, dtype=torch.float64)
+    inputs = (atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    model = EMLE(
+        model=dispersion_model[0],
+        dispersion_mode="lj",
+        lj_cutoff=6.0,
+        lj_switch_distance=4.5,
+        lj_correction_sigma=sigma_mm,
+        lj_correction_epsilon=epsilon_mm.tolist(),
+        **kwargs,
+    )
+    E_cut = _lj_reference(*args, 6.0, 4.5)
+    E_tail = _lj_reference(*args, 6.0, 4.5, cell, sigma_mm, epsilon_mm)
+    assert abs(E_cut - E_full) > 1e-4 * abs(E_full)
+    assert abs(E_tail - E_cut) > 1e-4 * abs(E_cut)
+    E = model(*inputs, sigma_mm=sigma_mm, epsilon_mm=epsilon_mm)
+    assert abs(E[2, 0].item() - E_cut) < 1e-10 * abs(E_cut)
+    E = model(*inputs, cell=cell, sigma_mm=sigma_mm, epsilon_mm=epsilon_mm)
+    assert abs(E[2, 0].item() - E_tail) < 1e-10 * abs(E_tail)
+    assert torch.allclose(E[:2], E_ref, rtol=1e-12, atol=1e-14)
+
+    # The correction is independent of the empty local MM list.
+    E = model(
+        atomic_numbers,
+        charges_mm[:0],
+        xyz_qm,
+        xyz_mm[:0],
+        cell=cell,
+        sigma_mm=sigma_mm[:0],
+        epsilon_mm=epsilon_mm[:0],
+    )
+    assert E.shape == (3, 1)
+    assert torch.all(E[:2] == 0)
+    assert E[2, 0].item() == pytest.approx(E_tail - E_cut, rel=1e-10)
+
+    # With pre-processing, the Lennard-Jones energy is computed from the
+    # minimum image positions of the MM atoms. Move every second MM atom to
+    # another periodic image.
+    cell = 60.0 * torch.eye(3, dtype=torch.float64)
+    xyz_mm_shifted = xyz_mm.clone()
+    xyz_mm_shifted[::2] += cell[0]
+    model = EMLE(model=dispersion_model[0], dispersion_mode="lj", cutoff=25.0, **kwargs)
+    lj_kwargs = dict(cell=cell, sigma_mm=sigma_mm, epsilon_mm=epsilon_mm)
+    E = model(atomic_numbers, charges_mm, xyz_qm, xyz_mm_shifted, **lj_kwargs)
+    assert abs(E[2, 0].item() - E_full) > 1e-2 * abs(E_full)
+    E = model(
+        atomic_numbers,
+        charges_mm,
+        xyz_qm,
+        xyz_mm_shifted,
+        preprocess=True,
+        **lj_kwargs,
+    )
+    assert abs(E[2, 0].item() - E_full) < 1e-10 * abs(E_full)
+
+
+def test_emle_lj_gradients_finite_difference(dispersion_model):
+    """
+    Check the gradients of the Lennard-Jones energy against central finite
+    differences, with a cell, a switching function and the long-range
+    correction.
+    """
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    cell = 35.0 * torch.eye(3, dtype=torch.float64)
+
+    model = EMLE(
+        model=dispersion_model[0],
+        dispersion_mode="lj",
+        lj_cutoff=6.0,
+        lj_switch_distance=4.5,
+        lj_correction_sigma=sigma_mm,
+        lj_correction_epsilon=epsilon_mm,
+        device=torch.device("cpu"),
+        dtype=torch.float64,
+    )
+
+    def energy(xyz_qm, xyz_mm):
+        return model(
+            atomic_numbers,
+            charges_mm,
+            xyz_qm,
+            xyz_mm,
+            cell=cell,
+            sigma_mm=sigma_mm,
+            epsilon_mm=epsilon_mm,
+        )[2].sum()
+
+    # MM atoms with a Lennard-Jones site: the closest to the QM region, one
+    # with pairs in the switching region only, and one beyond the cutoff.
+    r = torch.cdist(xyz_qm, xyz_mm)
+    r_min = torch.where(epsilon_mm > 0, r.min(dim=0).values, torch.inf)
+    i_close = int(torch.argmin(r_min))
+    i_switch = int(torch.nonzero((r_min > 4.5) & (r_min < 6.0))[0])
+    r_min = torch.where(epsilon_mm > 0, r.min(dim=0).values, -torch.inf)
+    i_far = int(torch.argmax(r_min))
+    assert r_min[i_far] > 6.0
+
+    xyz_qm.requires_grad_(True)
+    xyz_mm.requires_grad_(True)
+    grad_qm, grad_mm = torch.autograd.grad(energy(xyz_qm, xyz_mm), (xyz_qm, xyz_mm))
+    xyz_qm = xyz_qm.detach()
+    xyz_mm = xyz_mm.detach()
+
+    assert torch.all(grad_qm.abs().sum(dim=1) > 0)
+    assert torch.all(grad_mm[i_far] == 0)
+    assert torch.all(grad_mm[epsilon_mm == 0] == 0)
+
+    h = 1e-5
+    for i in range(len(atomic_numbers)):
+        for k in range(3):
+            d = torch.zeros_like(xyz_qm)
+            d[i, k] = h
+            fd = (energy(xyz_qm + d, xyz_mm) - energy(xyz_qm - d, xyz_mm)) / (2 * h)
+            assert torch.isclose(grad_qm[i, k], fd, rtol=1e-5, atol=1e-8)
+    for i in (i_close, i_switch):
+        for k in range(3):
+            d = torch.zeros_like(xyz_mm)
+            d[i, k] = h
+            fd = (energy(xyz_qm, xyz_mm + d) - energy(xyz_qm, xyz_mm - d)) / (2 * h)
+            assert torch.isclose(grad_mm[i, k], fd, rtol=1e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize("method", ["electrostatic", "mm"])
+def test_emle_lj_conversion(method, dispersion_model):
+    """
+    Check that a model with Lennard-Jones embedding can be converted to
+    TorchScript, saved and loaded, pickled and converted between data types.
+    """
+    import pickle
+
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    cell = 35.0 * torch.eye(3, dtype=torch.float64)
+    n_qm = len(atomic_numbers)
+
+    kwargs = dict(
+        method=method,
+        dispersion_mode="lj",
+        lj_cutoff=6.0,
+        lj_switch_distance=4.5,
+        lj_correction_sigma=sigma_mm,
+        lj_correction_epsilon=epsilon_mm,
+    )
+    if method == "mm":
+        kwargs["mm_charges"] = numpy.linspace(-0.3, 0.3, n_qm)
+        kwargs["mm_sigma"] = numpy.linspace(2.5, 3.5, n_qm)
+        kwargs["mm_epsilon"] = numpy.linspace(1.0e-4, 3.0e-4, n_qm)
+    else:
+        kwargs["model"] = dispersion_model[0]
+    model = EMLE(device=torch.device("cpu"), dtype=torch.float64, **kwargs)
+
+    def run(m, _dtype=torch.float64):
+        x = xyz_qm.to(_dtype).requires_grad_(True)
+        y = xyz_mm.to(_dtype).requires_grad_(True)
+        energy = m(
+            atomic_numbers,
+            charges_mm.to(_dtype),
+            x,
+            y,
+            cell=cell.to(_dtype),
+            sigma_mm=sigma_mm.to(_dtype),
+            epsilon_mm=epsilon_mm.to(_dtype),
+        )
+        assert energy.shape == (3, 1)
+        assert energy.dtype == _dtype
+        return (energy,) + torch.autograd.grad(energy.sum(), (x, y))
+
+    expected = run(model)
+    assert expected[0][2].abs() > 0
+
+    # TorchScript optimises the graph between calls, so call the scripted
+    # model more than once.
+    scripted = torch.jit.script(model)
+    buffer = io.BytesIO()
+    torch.jit.save(scripted, buffer)
+    buffer.seek(0)
+    loaded = torch.jit.load(buffer)
+    for m in (scripted, loaded):
+        for _ in range(3):
+            for a, b in zip(run(m), expected):
+                assert torch.allclose(a, b, rtol=1e-9, atol=1e-12)
+
+    # Pickle.
+    unpickled = pickle.loads(pickle.dumps(model))
+    for a, b in zip(run(unpickled), expected):
+        assert torch.equal(a, b)
+
+    # Data type conversion, including the buffers of the Lennard-Jones module.
+    def buffers(m):
+        result = [b for b in m._lj.buffers() if b.is_floating_point()]
+        if method == "mm":
+            result += [m._mm_sigma, m._mm_epsilon]
+        return result
+
+    assert not any(k.startswith("_lj") for k, _ in model.named_parameters())
+    for m in (model, scripted):
+        m.float()
+        assert all(b.dtype == torch.float32 for b in buffers(m))
+        for a, b in zip(run(m, torch.float32), expected):
+            assert torch.allclose(a.double(), b, rtol=1e-3, atol=1e-5)
+        m.double()
+        assert all(b.dtype == torch.float64 for b in buffers(m))
+        for a, b in zip(run(m), expected):
+            assert torch.allclose(a, b, rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize("alpha_mode", ["fixed", "flexible"])
+def test_emle_lj_fused_ops(alpha_mode, dispersion_model):
+    """
+    Check that a TorchScript EMLE model with Lennard-Jones embedding using
+    the fused operators gives the same energies and gradients as the
+    standard model.
+    """
+    _require_fused_ops("cpu")
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    cell = 35.0 * torch.eye(3, dtype=torch.float64)
+
+    kwargs = dict(
+        model=dispersion_model[0],
+        alpha_mode=alpha_mode,
+        device=torch.device("cpu"),
+        dtype=torch.float64,
+        dispersion_mode="lj",
+        lj_cutoff=6.0,
+        lj_switch_distance=4.5,
+        lj_correction_sigma=sigma_mm,
+        lj_correction_epsilon=epsilon_mm,
+    )
+
+    def run(m):
+        x = xyz_qm.clone().requires_grad_(True)
+        y = xyz_mm.clone().requires_grad_(True)
+        energy = m(
+            atomic_numbers,
+            charges_mm,
+            x,
+            y,
+            cell=cell,
+            sigma_mm=sigma_mm,
+            epsilon_mm=epsilon_mm,
+        )
+        return (energy,) + torch.autograd.grad(energy.sum(), (x, y))
+
+    expected = run(EMLE(**kwargs))
+    model = torch.jit.script(EMLE(use_fused_ops=True, **kwargs))
+    for _ in range(3):
+        for a, b in zip(run(model), expected):
+            assert torch.allclose(a, b, rtol=1e-8, atol=1e-10)
+
+
+def test_emle_lj_methods(dispersion_model):
+    """
+    Check the Lennard-Jones energy for the embedding methods: the 'mm'
+    method uses the MM parameters of the QM atoms and needs no dispersion
+    parameters in the model, the other methods use the predicted ones.
+    """
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    inputs = (atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    lj_inputs = dict(sigma_mm=sigma_mm, epsilon_mm=epsilon_mm)
+    kwargs = dict(device=torch.device("cpu"), dtype=torch.float64)
+
+    # The 'mm' method, with the default model. Hydrogens have no
+    # Lennard-Jones interaction.
+    ANGSTROM_TO_BOHR = 1.8897261258369282
+    n_qm = len(atomic_numbers)
+    mm_charges = numpy.linspace(-0.3, 0.3, n_qm)
+    mm_sigma = numpy.linspace(2.5, 3.5, n_qm)
+    mm_epsilon = numpy.linspace(1.0e-4, 3.0e-4, n_qm)
+    mm_epsilon[atomic_numbers.numpy() == 1] = 0.0
+    mm_kwargs = dict(method="mm", mm_charges=mm_charges, **kwargs)
+    reference = EMLE(**mm_kwargs)
+    model = EMLE(
+        dispersion_mode="lj",
+        mm_sigma=mm_sigma.tolist(),
+        mm_epsilon=torch.tensor(mm_epsilon),
+        **mm_kwargs,
+    )
+    assert model._emle_base.c6_Z is None
+    x = xyz_qm.clone().requires_grad_(True)
+    E = model(atomic_numbers, charges_mm, x, xyz_mm, **lj_inputs)
+    assert E.shape == (3, 1)
+    assert torch.equal(E[:2], reference(*inputs))
+    E_lj_mm = E[2]
+    E_lj = _lj_reference(
+        mm_sigma * ANGSTROM_TO_BOHR, mm_epsilon, xyz_qm, xyz_mm, sigma_mm, epsilon_mm
+    )
+    assert abs(E_lj_mm.item() - E_lj) < 1e-12 * abs(E_lj)
+    (grad_qm,) = torch.autograd.grad(E_lj_mm.sum(), x)
+    assert torch.all(grad_qm[atomic_numbers == 1] == 0)
+    assert torch.all(grad_qm[atomic_numbers > 1].abs().sum(dim=1) > 0)
+
+    # The other methods use the same predicted parameters.
+    E_lj = None
+    for method in ["electrostatic", "nonpol", "mechanical"]:
+        reference = EMLE(model=dispersion_model[0], method=method, **kwargs)
+        model = EMLE(
+            model=dispersion_model[0], method=method, dispersion_mode="lj", **kwargs
+        )
+        E = model(*inputs, **lj_inputs)
+        assert E.shape == (3, 1)
+        assert torch.allclose(E[:2], reference(*inputs), rtol=1e-12, atol=1e-14)
+        if E_lj is None:
+            E_lj = E[2]
+            assert E_lj.abs() > 0
+        assert torch.equal(E[2], E_lj)
+
+    # The dispersion parameters of the model are not used for 'mm'.
+    model = EMLE(
+        model=dispersion_model[0],
+        dispersion_mode="lj",
+        mm_sigma=mm_sigma,
+        mm_epsilon=mm_epsilon,
+        **mm_kwargs,
+    )
+    E = model(*inputs, **lj_inputs)
+    assert torch.equal(E[2], E_lj_mm)
+    assert not torch.allclose(E[2], E_lj, rtol=1e-3)
+
+
+def test_emle_lj_errors(dispersion_model):
+    """
+    Check that invalid Lennard-Jones options and inputs are rejected.
+    """
+    import scipy.io
+
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system(
+        torch.float32
+    )
+    inputs = (atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    lj_inputs = dict(sigma_mm=sigma_mm, epsilon_mm=epsilon_mm)
+    n_qm = len(atomic_numbers)
+    path = dispersion_model[0]
+
+    with pytest.raises(ValueError, match="'dispersion_mode' must be None or 'lj'"):
+        EMLE(dispersion_mode="xdm")
+
+    # The model must have dispersion parameters, unless the method is 'mm',
+    # and 'c6_Z' and 'c6_ref' must be given together.
+    with pytest.raises(ValueError, match="no dispersion parameters"):
+        EMLE(dispersion_mode="lj")
+    # The polar hydrogen fold is not supported.
+    params = scipy.io.loadmat(path, squeeze_me=True)
+    params = {k: v for k, v in params.items() if not k.startswith("__")}
+    params["polar_h_fold"] = 0.04
+    fold = os.path.join(os.path.dirname(path), "fold.mat")
+    scipy.io.savemat(fold, params)
+    with pytest.raises(ValueError, match="polar hydrogen fold is not supported"):
+        EMLE(model=fold, dispersion_mode="lj")
+    assert EMLE(model=fold)(*inputs).shape == (2, 1)
+
+    # The options are only valid with Lennard-Jones embedding.
+    for name, value in [("mm_sigma", numpy.ones(n_qm)), ("lj_cutoff", 12.0)]:
+        with pytest.raises(ValueError, match=f"'{name}' requires 'dispersion_mode'"):
+            EMLE(model=path, **{name: value})
+
+    # The options of the Lennard-Jones module are validated by it.
+    with pytest.raises(ValueError, match="'switch_distance' must be"):
+        EMLE(model=path, dispersion_mode="lj", lj_cutoff=12.0, lj_switch_distance=12.0)
+    with pytest.raises(ValueError, match="'sigma_env' and 'epsilon_env' require"):
+        EMLE(
+            model=path,
+            dispersion_mode="lj",
+            lj_correction_sigma=sigma_mm,
+            lj_correction_epsilon=epsilon_mm,
+        )
+
+    # The 'mm' method needs the MM parameters of the QM atoms.
+    mm = dict(method="mm", mm_charges=numpy.zeros(n_qm), dispersion_mode="lj")
+    with pytest.raises(ValueError, match="'mm_sigma' and 'mm_epsilon' must be prov"):
+        EMLE(mm_sigma=numpy.ones(n_qm), **mm)
+    with pytest.raises(ValueError, match="must have the same length as 'mm_charges'"):
+        EMLE(mm_sigma=numpy.ones(n_qm - 1), mm_epsilon=numpy.ones(n_qm), **mm)
+
+    # Inputs of the forward method, in Python and in TorchScript.
+    model = EMLE(model=path, dispersion_mode="lj")
+    reference = EMLE(model=path)
+    base = reference._emle_base
+    external_params = {
+        "s": torch.ones(1, n_qm),
+        "q_core": torch.ones(1, n_qm),
+        "q_val": torch.ones(1, n_qm),
+        "k_Z": base.k_Z,
+        "a_Thole": base.a_Thole,
+    }
+    for m, r in [
+        (model, reference),
+        (torch.jit.script(model), torch.jit.script(reference)),
+    ]:
+        with pytest.raises(Exception, match="'sigma_mm' and 'epsilon_mm' are required"):
+            m(*inputs, sigma_mm=sigma_mm)
+        with pytest.raises(Exception, match="must have the same shape"):
+            m(*inputs, sigma_mm=sigma_mm[:-1], epsilon_mm=epsilon_mm)
+        with pytest.raises(Exception, match="'external_params' cannot be used"):
+            m(*inputs, external_params=external_params, **lj_inputs)
+        with pytest.raises(Exception, match="require 'dispersion_mode' to be 'lj'"):
+            r(*inputs, **lj_inputs)
+
+
+def test_emle_lj_openmm():
+    """
+    Check the Lennard-Jones energy of the 'mm' method in a periodic box,
+    with a switching function and the long-range correction, against OpenMM.
+    """
+    openmm = pytest.importorskip("openmm")
+    from openmm import unit
+
+    HARTREE_TO_KJ_MOL = 2625.4996394798254
+    cutoff, switch_distance, box = 12.0, 10.0, 36.0
+
+    # The QM region at the centre of a box of MM atoms on a distorted grid.
+    z = numpy.load("tests/input/atomic_numbers.npy")
+    xyz_qm = numpy.load("tests/input/xyz_qm.npy")
+    xyz_qm = xyz_qm - xyz_qm.mean(axis=0) + 0.5 * box
+    rng = numpy.random.default_rng(42)
+    grid = (numpy.indices((12, 12, 12)).reshape(3, -1).T + 0.5) * (box / 12)
+    xyz_mm = grid + rng.uniform(-0.5, 0.5, grid.shape)
+    r = numpy.linalg.norm(xyz_qm[:, None] - xyz_mm[None], axis=-1)
+    xyz_mm = xyz_mm[r.min(axis=0) > 2.5]
+    n_qm, n_mm = len(z), len(xyz_mm)
+
+    # Lennard-Jones parameters in Angstrom and Hartree. Some atoms of both
+    # regions have no Lennard-Jones interaction.
+    sigma_qm = rng.uniform(2.5, 3.5, n_qm)
+    epsilon_qm = rng.uniform(1.0e-4, 3.0e-4, n_qm)
+    epsilon_qm[z == 1] = 0.0
+    sigma_mm = rng.choice([1.0, 3.0, 3.2, 3.4], n_mm)
+    epsilon_mm = rng.choice([1.5e-4, 2.5e-4], n_mm)
+    epsilon_mm[sigma_mm == 1.0] = 0.0
+
+    def openmm_energy(use_correction):
+        system = openmm.System()
+        system.setDefaultPeriodicBoxVectors(
+            *(0.1 * box * numpy.eye(3) * unit.nanometer)
+        )
+        force = openmm.CustomNonbondedForce(
+            "4*epsilon*((sigma/r)^12-(sigma/r)^6);"
+            "sigma=0.5*(sigma1+sigma2); epsilon=sqrt(epsilon1*epsilon2)"
+        )
+        force.addPerParticleParameter("sigma")
+        force.addPerParticleParameter("epsilon")
+        force.setNonbondedMethod(openmm.CustomNonbondedForce.CutoffPeriodic)
+        force.setCutoffDistance(0.1 * cutoff)
+        force.setUseSwitchingFunction(True)
+        force.setSwitchingDistance(0.1 * switch_distance)
+        force.setUseLongRangeCorrection(use_correction)
+        for sigma, epsilon in zip(
+            numpy.concatenate([sigma_qm, sigma_mm]),
+            numpy.concatenate([epsilon_qm, epsilon_mm]),
+        ):
+            system.addParticle(1.0)
+            force.addParticle([0.1 * sigma, epsilon * HARTREE_TO_KJ_MOL])
+        force.addInteractionGroup(range(n_qm), range(n_qm, n_qm + n_mm))
+        system.addForce(force)
+        context = openmm.Context(
+            system,
+            openmm.VerletIntegrator(0.001),
+            openmm.Platform.getPlatformByName("Reference"),
+        )
+        context.setPositions(0.1 * numpy.concatenate([xyz_qm, xyz_mm]))
+        energy = context.getState(getEnergy=True).getPotentialEnergy()
+        return energy.value_in_unit(unit.kilojoule_per_mole) / HARTREE_TO_KJ_MOL
+
+    def emle_energy(use_correction):
+        kwargs = {}
+        if use_correction:
+            kwargs["lj_correction_sigma"] = sigma_mm
+            kwargs["lj_correction_epsilon"] = epsilon_mm
+        model = EMLE(
+            method="mm",
+            mm_charges=numpy.zeros(n_qm),
+            dispersion_mode="lj",
+            mm_sigma=sigma_qm,
+            mm_epsilon=epsilon_qm,
+            lj_cutoff=cutoff,
+            lj_switch_distance=switch_distance,
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+            **kwargs,
+        )
+        energy = model(
+            torch.tensor(z, dtype=torch.int64),
+            torch.zeros(n_mm, dtype=torch.float64),
+            torch.tensor(xyz_qm, dtype=torch.float64),
+            torch.tensor(xyz_mm, dtype=torch.float64),
+            cell=box * torch.eye(3, dtype=torch.float64),
+            sigma_mm=torch.tensor(sigma_mm, dtype=torch.float64),
+            epsilon_mm=torch.tensor(epsilon_mm, dtype=torch.float64),
+        )
+        assert torch.all(energy[:2] == 0)
+        return energy[2, 0].item()
+
+    E_pair, E_pair_ref = emle_energy(False), openmm_energy(False)
+    assert abs(E_pair - E_pair_ref) < 1e-9 * abs(E_pair_ref)
+
+    # The long-range correction on its own.
+    E_tail = emle_energy(True) - E_pair
+    E_tail_ref = openmm_energy(True) - E_pair_ref
+    assert abs(E_tail_ref) > 1e-3 * abs(E_pair_ref)
+    # OpenMM averages the correction over the N (N + 1) / 2 pairs of all N
+    # particles including self pairs, which scales it by N / (N + 1).
+    n = n_qm + n_mm
+    E_tail = E_tail * n / (n + 1)
+    assert abs(E_tail - E_tail_ref) < 1e-6 * abs(E_tail_ref)
