@@ -409,3 +409,173 @@ there is no need to specify the ``lambda_interpolate`` keyword when creating an
 ``EMLECalculator`` instance. Instead, interpolation can be enabled when creating a
 ``Sire`` dynamics object via the same keyword. (See the
 `tutorial <https://sire.openbiosim.org/tutorial/part08/02_emle.html>`__ for details.)
+
+.. _ref_lj_embedding:
+
+Lennard-Jones embedding
+-----------------------
+
+By default, the Lennard-Jones interaction between the QM and MM atoms is left
+to the MD engine, which uses fixed MM parameters for the QM atoms.
+Alternatively, ``emle-engine`` can compute this interaction itself, using
+Lennard-Jones parameters for the QM atoms that are derived from properties
+predicted by the EMLE model, and so depend on the geometry of the QM region.
+This is enabled with the ``dispersion_mode="lj"`` option of the
+``EMLECalculator``:
+
+.. code-block:: python
+
+    import sire as sr
+
+    from emle.calculator import EMLECalculator
+
+    # Save the original LJ parameters before editing the Sire system.
+    lj = [atom.property("LJ") for atom in mols.atoms()]
+    lj_sigma = [p.sigma().to(sr.units.angstrom) for p in lj]
+    lj_epsilon = [p.epsilon().to(sr.u("kJ mol-1")) for p in lj]
+
+    # Disable native LJ for the QM molecules before creating the MD context.
+    for mol in mols.atoms(qm_indices).molecules():
+        cursor = mol.cursor()
+        for atom in cursor.atoms():
+            p = atom["LJ"]
+            atom["LJ"] = sr.mm.LJParameter(p.sigma(), 0 * sr.units.kcal_per_mol)
+        mols.update(cursor.commit())
+
+    calculator = EMLECalculator(
+        model="model.mat",
+        backend="xtb",
+        dispersion_mode="lj",
+        qm_indices=qm_indices,
+        lj_sigma=lj_sigma,
+        lj_epsilon=lj_epsilon,
+        lj_cutoff=12.0,
+        lj_switch_distance=11.0,
+    )
+
+    qm_mols, engine = sr.qm.emle(mols, mols.atoms(qm_indices), calculator, cutoff="12A")
+
+The options are:
+
+* ``qm_indices``: the zero-based indices of the atoms of the QM region within
+  the system, in the order in which the QM atoms are passed to the calculator.
+* ``lj_sigma`` and ``lj_epsilon``: the Lennard-Jones parameters of *all* atoms
+  of the system, including the QM region, in Angstrom and kJ/mol. There is one
+  value per atom, in the order of the topology, i.e. the order of the atom
+  indices used by the MD engine. An atom with a zero epsilon has no
+  Lennard-Jones interaction, and neither do MM charges without an atom index,
+  e.g. the virtual sites of four-site water models, which have no
+  Lennard-Jones parameters in a force field either.
+* ``lj_cutoff``: the cutoff distance in Angstrom. This is required and should
+  match the cutoff of the MD engine. It must not be larger than the cutoff used
+  to select the MM atoms that are passed to the calculator, since pairs that are
+  not passed are not computed. This is the ``cutoff`` argument of
+  ``sire.qm.emle``, which defaults to 7.5 Angstrom, so it has to be set as in
+  the example above. It is also the cutoff of the electrostatic embedding. The
+  calculator can't check that the two cutoffs are consistent. The pair
+  distances are computed from the coordinates that the MD engine passes, as
+  for the electrostatic embedding.
+* ``lj_switch_distance``: the distance in Angstrom at which the interaction
+  starts to be switched off, reaching zero at ``lj_cutoff``. The switching
+  function is the one used by ``OpenMM``. If not set, the interaction is
+  truncated at ``lj_cutoff``.
+
+The EMLE model must contain dispersion parameters (the ``c6_Z`` and ``c6_ref``
+keys of the model file), see :ref:`training <ref_dispersion_model>`, unless
+``MM`` embedding is used. The
+Lennard-Jones energy is added to the embedding energy, so it is part of the
+energy and forces that are returned to the MD engine. The MD engine must not
+compute the Lennard-Jones interaction between the QM and MM atoms as well, e.g.
+set the epsilon of the QM atoms to zero there. The values passed as
+``lj_epsilon`` must still be the original ones.
+
+For each atom :math:`i` of the QM region, the model predicts an isotropic
+polarisability :math:`\alpha_i`, an XDM exchange-hole dipole moment
+:math:`\langle M_1^2 \rangle_i` and, optionally, a scaling factor :math:`k_i`
+for its van der Waals radius, which is one if the model has no
+``sigma_scale_ref`` key. In atomic units, the dispersion coefficient and the
+Lennard-Jones parameters of the atom are:
+
+.. math::
+
+    C_{6,i} &= \tfrac{1}{2} \langle M_1^2 \rangle_i \, \alpha_i \\
+    r_{\mathrm{min},i} &= 2 \times 2.54 \, \alpha_i^{1/7} \, k_i \\
+    \sigma_i &= r_{\mathrm{min},i} \, / \, 2^{1/6} \\
+    \epsilon_i &= C_{6,i} \, / \, (2 \, r_{\mathrm{min},i}^6)
+
+Here :math:`2.54 \, \alpha_i^{1/7}` is the van der Waals radius of
+`Fedorov et al. <https://doi.org/10.1103/PhysRevLett.121.183401>`__ and the
+well depth is such that :math:`4 \epsilon_i \sigma_i^6 = C_{6,i}`. The
+parameters of a pair of a QM and an MM atom follow from the Lorentz-Berthelot
+combining rules, :math:`\sigma_{ij} = (\sigma_i + \sigma_j) / 2` and
+:math:`\epsilon_{ij} = \sqrt{\epsilon_i \epsilon_j}`. When using ``MM``
+embedding, the parameters of the QM atoms are instead those given in
+``lj_sigma`` and ``lj_epsilon``.
+
+If the model file has a ``polar_h_fold`` key, part of the dispersion
+coefficient of each hydrogen bonded to nitrogen or oxygen (or to the elements
+listed in the ``polar_h_partners`` key) is moved to the atom that it is bonded
+to. Such a hydrogen keeps the fraction :math:`f` given by ``polar_h_fold``,
+either a single value or one value per element:
+
+.. math::
+
+    \sqrt{C_{6,\mathrm{X}}} &\leftarrow \sqrt{C_{6,\mathrm{X}}} + (1 - \sqrt{f}) \sqrt{C_{6,\mathrm{H}}} \\
+    \sqrt{C_{6,\mathrm{H}}} &\leftarrow \sqrt{f} \sqrt{C_{6,\mathrm{H}}}
+
+When polar-H redistribution is enabled, the bonds of the QM region are
+required. They are set with ``set_polar_h_bonds``, e.g. from the Sire
+topology when the QM region is a single molecule, ``mol``:
+
+.. code-block:: python
+
+    calculator.set_polar_h_bonds(
+        [(b.atom0().index().value(), b.atom1().index().value()) for b in mol.bonds()]
+    )
+
+Each bond is a pair of zero-based indices within the QM region, in the order
+in which the QM atoms are passed to the calculator, i.e. positions in
+``qm_indices``. An explicit empty list means there are no bonds.
+
+A long-range correction is added for the interactions that are removed by the
+cutoff and the switching function. It assumes a uniform density of the MM
+atoms beyond the switching distance and uses the parameters of all MM atoms of
+the system, i.e. the entries of ``lj_sigma`` and ``lj_epsilon`` that aren't in
+``qm_indices``. The correction depends on the positions of the QM atoms
+through their parameters, which is included in the forces. It is inversely
+proportional to the volume of the cell, but its contribution to the virial is
+not computed. The correction is added whenever a cell is passed to the
+calculator, including when the local MM selection is empty.
+``Sire`` always passes a cell, also for a system that isn't periodic,
+for which it is a box around the system. The correction is only meaningful for
+a periodic system, so for any other system it must be disabled with the
+``lj_long_range_correction=False`` option of the ``EMLECalculator``.
+
+There are some limitations:
+
+* Lennard-Jones embedding needs the indices of the MM atoms, to look up their
+  parameters. It is only available via the ``emle-sire`` interface, when an
+  ``EMLECalculator`` is passed to ``sire.qm.emle``: ``Sire`` doesn't pass the
+  indices to an ``EMLE`` model that is passed instead, and ``sander`` doesn't
+  provide them, so there are no ``emle-server`` options for it. The
+  ``dispersion_mode``, ``lj_sigma``, ``lj_epsilon``, ``lj_cutoff``,
+  ``lj_switch_distance`` and ``lj_long_range_correction`` options aren't
+  written to the settings file.
+* It can't be used with the ``emle-mace`` backend, i.e. the
+  ``MACEEMLEJoint`` model. The ``torchani`` and ``mace`` backends, and the
+  ``ANI2xEMLE``, ``MACEEMLE`` and ``DeePMDEMLE`` models, support it: with the
+  ``emle_kwargs`` constructor argument, e.g.
+  ``emle_kwargs={"dispersion_mode": "lj", "lj_cutoff": 12.0}``, their
+  ``forward`` methods take ``sigma_mm`` and ``epsilon_mm`` and return the
+  Lennard-Jones energy as a fourth component.
+* The QM region must consist of whole molecules. If it is covalently bonded
+  to MM atoms then ``Sire`` adds link atoms, which have no entry in
+  ``qm_indices``, and the Lennard-Jones interactions between the atoms close
+  to the boundary would have to be excluded, as they are in a force field.
+  This isn't supported, so the calculator raises an error if the number of QM
+  atoms that it is passed differs from the number of ``qm_indices``.
+
+When performing end-state correction simulations, the Lennard-Jones energy is
+interpolated together with the other terms. The MM end state uses the
+parameters of the QM atoms from ``lj_sigma`` and ``lj_epsilon``, and the EMLE
+end state those predicted by the model.

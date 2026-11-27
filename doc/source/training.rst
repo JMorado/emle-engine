@@ -111,4 +111,62 @@ The ``--computer-n-species`` and ``--computer-zid-map`` arguments are only
 needed when using a common AEV computer for both gas phase backend and EMLE
 model.
 
+.. _ref_dispersion_model:
 
+Dispersion model
+----------------
+
+:ref:`Lennard-Jones embedding <ref_lj_embedding>` needs a model that also predicts
+the dispersion coefficients of the atoms of the QM region. These are obtained
+from the XDM exchange-hole dipole moments :math:`\langle M_1^2 \rangle` of
+the atoms, which are learned with GPR in the same way as the other atomic
+properties. The atomic dispersion coefficient is then
+:math:`C_6 = \tfrac{1}{2} \langle M_1^2 \rangle \alpha`, where
+:math:`\alpha` is the isotropic atomic polarizability predicted by the Thole
+model.
+
+The dispersion model isn't supported by ``emle-train``. It is trained with the
+``EMLETrainer`` class, by passing the reference moments as ``c6``. Like the
+other per-atom properties, these are given as one array per molecule, or as a
+single array padded with zeros, and are in atomic units. The dispersion model
+can be trained together with the rest of the model, or added to an existing
+one, which is then left unchanged:
+
+.. code-block:: python
+
+    import torch
+
+    from emle.train import EMLETrainer
+
+    trainer = EMLETrainer()
+    trainer.train(
+        z=z,
+        xyz=xyz,
+        s=s,
+        q_mol=q_mol,
+        c6=c6,
+        emle_model="model.mat",
+        model_filename="model_c6.mat",
+        plot_data_filename="plot_c6.mat",
+        device=torch.device("cpu"),
+    )
+
+Here ``z``, ``xyz`` (Angstrom) and ``s`` are the atomic numbers, positions and
+MBIS valence widths (Bohr) of the training molecules, and ``q_mol`` their total
+charges, which are required when no MBIS charges are passed. The learning rate
+and the strength of the L2 regularisation of the reference values are set with
+``lr_c6`` and ``l2_reg_c6``.
+
+The ``c6_Z`` and ``c6_ref`` keys are added to the resulting model file. When
+``plot_data_filename`` is set, the reference and predicted moments are written
+to it as ``c6_qm`` and ``c6_emle``. When the dispersion model is added to an
+existing model, elements of that model that don't occur in the training set
+keep the initial guess of their parameters, for which the predicted moments
+are one, and a warning is logged.
+
+Further optional keys of the model file are used by Lennard-Jones embedding
+but aren't trained by ``EMLETrainer``: ``sigma_scale_ref``, the reference
+values for the scaling factors of the van der Waals radii, and
+``polar_h_fold`` and ``polar_h_partners``, which control the redistribution of
+the dispersion coefficients of polar hydrogens. If they are present in the
+model passed as ``emle_model`` then they are copied to the new model file.
