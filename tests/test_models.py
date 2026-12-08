@@ -2460,6 +2460,45 @@ def test_emle_dispersion_model_composite(
     )
 
 
+
+@pytest.mark.parametrize("model_class", ["ANI2xEMLE", "MACEEMLE"])
+def test_emle_lj_composite(model_class, dispersion_model):
+    """
+    Check that a composite model with Lennard-Jones embedding returns the in
+    vacuo energy followed by the energy components of its EMLE model, also
+    without MM atoms, when only the long-range correction is left, and after
+    conversion to TorchScript.
+    """
+    if model_class == "MACEEMLE":
+        pytest.importorskip("mace")
+    model_class = {"ANI2xEMLE": ANI2xEMLE, "MACEEMLE": MACEEMLE}[model_class]
+
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, sigma_mm, epsilon_mm = _lj_system()
+    lj_kwargs = dict(
+        dispersion_mode="lj",
+        lj_cutoff=9.0,
+        lj_switch_distance=8.0,
+        lj_correction_sigma=[3.15] * 100,
+        lj_correction_epsilon=[2.5e-4] * 100,
+    )
+    cell = 30.0 * torch.eye(3, dtype=torch.float64)
+    emle = EMLE(model=dispersion_model[0], dtype=torch.float64, **lj_kwargs)
+    composite = model_class(
+        emle_model=dispersion_model[0], dtype=torch.float64, emle_kwargs=lj_kwargs
+    )
+    no_lj = model_class(emle_model=dispersion_model[0], dtype=torch.float64)
+
+    args = (atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    empty = (atomic_numbers, charges_mm[:0], xyz_qm, xyz_mm[:0])
+    for m in (composite, torch.jit.script(composite)):
+        for inputs, n in ((args, len(sigma_mm)), (empty, 0)):
+            kwargs = dict(cell=cell, sigma_mm=sigma_mm[:n], epsilon_mm=epsilon_mm[:n])
+            E = m(*inputs, **kwargs)
+            assert E.shape == (4, 1)
+            assert torch.allclose(E[1:], emle(*inputs, **kwargs), rtol=1e-10)
+        assert torch.allclose(E[0], no_lj(*args)[0])
+    assert E[3] < 0
+
 def _lj_qm_parameters(model, atomic_numbers, xyz_qm, polar_h=(), fold=1.0):
     """
     The Lennard-Jones parameters of the QM atoms of one system, in Bohr and

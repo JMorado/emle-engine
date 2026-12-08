@@ -50,6 +50,7 @@ class DeePMDEMLE(_torch.nn.Module):
         switch_width=0.2,
         device=None,
         dtype=None,
+        emle_kwargs=None,
     ):
         """
         Constructor.
@@ -102,6 +103,12 @@ class DeePMDEMLE(_torch.nn.Module):
 
         dtype: torch.dtype
             The data type to use for the model's floating-point tensors.
+
+        emle_kwargs: dict
+            Additional keyword arguments for the EMLE model, e.g. the
+            Lennard-Jones options 'dispersion_mode', 'lj_cutoff',
+            'lj_switch_distance', 'lj_correction_sigma' and
+            'lj_correction_epsilon'. See :class:`emle.models.EMLE`.
         """
 
         super().__init__()
@@ -134,7 +141,11 @@ class DeePMDEMLE(_torch.nn.Module):
             device=device,
             dtype=dtype,
             create_aev_calculator=True,
+            **(emle_kwargs or {}),
         )
+
+        # Whether the EMLE model also returns the Lennard-Jones energy.
+        self._use_lj = self._emle._lj is not None
 
         # Normalise deepmd_model to a list of paths. A single str path keeps
         # backward compatibility with the compile-path (single-model only);
@@ -298,6 +309,19 @@ class DeePMDEMLE(_torch.nn.Module):
         """
         self._emle.set_cutoff(cutoff, switch_width)
 
+    def set_polar_h_bonds(self, bonds):
+        """
+        Set the bonds of the QM region for the polar hydrogen redistribution
+        of the EMLE model, see :meth:`emle.models.EMLE.set_polar_h_bonds`.
+
+        Parameters
+        ----------
+
+        bonds: List[Tuple[int, int]], numpy.ndarray, torch.Tensor (N_BONDS, 2)
+            The indices of the atoms of each bond, within the QM region.
+        """
+        self._emle.set_polar_h_bonds(bonds)
+
     def to(self, *args, **kwargs):
         """
         Performs Tensor dtype and/or device conversion on the model.
@@ -355,10 +379,13 @@ class DeePMDEMLE(_torch.nn.Module):
         qm_charge: int = 0,
         preprocess: bool = False,
         use_switching_function: bool = False,
+        sigma_mm: Optional[Tensor] = None,
+        epsilon_mm: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Compute the DeePMD in-vacuo energy together with the static and
-        induced EMLE energy components.
+        induced EMLE energy components, and the Lennard-Jones energy if the
+        EMLE model has Lennard-Jones embedding.
 
         Parameters
         ----------
@@ -396,12 +423,21 @@ class DeePMDEMLE(_torch.nn.Module):
             function. Requires 'cutoff' to have been set when the model was
             created.
 
+        sigma_mm: torch.Tensor (N_MM_ATOMS,) or (BATCH, N_MM_ATOMS)
+            Lennard-Jones sigma of the MM atoms in Angstrom, see
+            :meth:`emle.models.EMLE.forward`. Required with Lennard-Jones
+            embedding.
+
+        epsilon_mm: torch.Tensor (N_MM_ATOMS,) or (BATCH, N_MM_ATOMS)
+            Lennard-Jones epsilon of the MM atoms in Hartree.
+
         Returns
         -------
 
         result: torch.Tensor (3,) or (3, BATCH)
             The DeePMD and static and induced EMLE energy components in
-            Hartree.
+            Hartree. With Lennard-Jones embedding the shape is (4,) or
+            (4, BATCH) and the last component is the Lennard-Jones energy.
         """
         device = xyz_qm.device
 
@@ -486,8 +522,10 @@ class DeePMDEMLE(_torch.nn.Module):
                 ).to(self._dtype)
                 self._grads_qbc[j] = (-out_j["force"] * EV_TO_HARTREE).to(self._dtype)
 
-        # Static and induced EMLE components for the whole batch.
-        if xyz_mm.shape[1] == 0:
+        # Static and induced EMLE components for the whole batch. The
+        # Lennard-Jones energy can have a long-range correction without MM
+        # atoms, so EMLE computes it.
+        if xyz_mm.shape[1] == 0 and not self._use_lj:
             zeros = _torch.zeros(num_batches, dtype=self._dtype, device=device)
             return _torch.stack((E_vac, zeros, zeros))
 
@@ -498,6 +536,8 @@ class DeePMDEMLE(_torch.nn.Module):
             xyz_mm,
             cell,
             qm_charge,
+            sigma_mm=sigma_mm,
+            epsilon_mm=epsilon_mm,
         )
 
-        return _torch.stack((E_vac, E_emle[0], E_emle[1]))
+        return _torch.cat((E_vac.unsqueeze(0), E_emle), dim=0)

@@ -247,6 +247,7 @@ class ANI2xEMLE(_torch.nn.Module):
         use_fused_ops=False,
         device=None,
         dtype=None,
+        emle_kwargs=None,
     ):
         """
         Constructor.
@@ -327,6 +328,12 @@ class ANI2xEMLE(_torch.nn.Module):
 
         dtype: torch.dtype
             The data type to use for the models floating point tensors.
+
+        emle_kwargs: dict
+            Additional keyword arguments for the EMLE model, e.g. the
+            Lennard-Jones options 'dispersion_mode', 'lj_cutoff',
+            'lj_switch_distance', 'lj_correction_sigma' and
+            'lj_correction_epsilon'. See :class:`emle.models.EMLE`.
         """
 
         # Call the base class constructor.
@@ -376,7 +383,11 @@ class ANI2xEMLE(_torch.nn.Module):
             dtype=dtype,
             create_aev_calculator=False,
             use_fused_ops=use_fused_ops,
+            **(emle_kwargs or {}),
         )
+
+        # Whether the EMLE model also returns the Lennard-Jones energy.
+        self._use_lj = self._emle._lj is not None
 
         if ani2x_model is not None:
             if not isinstance(ani2x_model, _torch.nn.Module):
@@ -558,6 +569,19 @@ class ANI2xEMLE(_torch.nn.Module):
         """
         self._emle.set_cutoff(cutoff, switch_width)
 
+    def set_polar_h_bonds(self, bonds):
+        """
+        Set the bonds of the QM region for the polar hydrogen redistribution
+        of the EMLE model, see :meth:`emle.models.EMLE.set_polar_h_bonds`.
+
+        Parameters
+        ----------
+
+        bonds: List[Tuple[int, int]], numpy.ndarray, torch.Tensor (N_BONDS, 2)
+            The indices of the atoms of each bond, within the QM region.
+        """
+        self._emle.set_polar_h_bonds(bonds)
+
     def to(self, *args, **kwargs):
         """
         Performs Tensor dtype and/or device conversion on the model.
@@ -646,9 +670,13 @@ class ANI2xEMLE(_torch.nn.Module):
         qm_charge: Union[int, Tensor] = 0,
         preprocess: bool = False,
         use_switching_function: bool = False,
+        sigma_mm: Optional[Tensor] = None,
+        epsilon_mm: Optional[Tensor] = None,
     ) -> Tensor:
         """
-        Compute the the ANI2x and static and induced EMLE energy components.
+        Compute the the ANI2x and static and induced EMLE energy components,
+        and the Lennard-Jones energy if the EMLE model has Lennard-Jones
+        embedding.
 
         Parameters
         ----------
@@ -686,11 +714,21 @@ class ANI2xEMLE(_torch.nn.Module):
             function. Requires 'cutoff' to have been set when the model was
             created.
 
+        sigma_mm: torch.Tensor (N_MM_ATOMS,) or (BATCH, N_MM_ATOMS)
+            Lennard-Jones sigma of the MM atoms in Angstrom, see
+            :meth:`emle.models.EMLE.forward`. Required with Lennard-Jones
+            embedding.
+
+        epsilon_mm: torch.Tensor (N_MM_ATOMS,) or (BATCH, N_MM_ATOMS)
+            Lennard-Jones epsilon of the MM atoms in Hartree.
+
         Returns
         -------
 
         result: torch.Tensor (3,) or (3, BATCH)
             The ANI2x and static and induced EMLE energy components in Hartree.
+            With Lennard-Jones embedding the shape is (4,) or (4, BATCH) and
+            the last component is the Lennard-Jones energy.
         """
         # Batch the inputs if necessary.
         if atomic_numbers.ndim == 1:
@@ -731,8 +769,9 @@ class ANI2xEMLE(_torch.nn.Module):
             aev = self._ani2x.aev_computer._aev
 
         # If there are no point charges, return the in vacuo energy and zeros
-        # for the static and induced terms.
-        if xyz_mm.shape[1] == 0:
+        # for the static and induced terms. The Lennard-Jones energy can have
+        # a long-range correction without MM atoms, so EMLE computes it.
+        if xyz_mm.shape[1] == 0 and not self._use_lj:
             zero = _torch.zeros(
                 atomic_numbers.shape[0], dtype=xyz_qm.dtype, device=xyz_qm.device
             )
@@ -749,7 +788,9 @@ class ANI2xEMLE(_torch.nn.Module):
             xyz_mm,
             cell,
             qm_charge,
+            sigma_mm=sigma_mm,
+            epsilon_mm=epsilon_mm,
         )
 
         # Return the ANI2x and EMLE energy components.
-        return _torch.stack((E_vac, E_emle[0], E_emle[1]))
+        return _torch.cat((E_vac.unsqueeze(0), E_emle), dim=0)

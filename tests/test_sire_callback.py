@@ -469,6 +469,56 @@ def test_lj_backends(dispersion_model, monkeypatch):
     assert calculator._settings == {**settings, "qm_indices": qm_indices}
 
 
+@pytest.mark.parametrize("backend", ["torchani", "mace"])
+def test_lj_torch_backend(backend, dispersion_model, tmp_path):
+    """
+    Make sure that a Torch base backend, which computes the embedding energy
+    itself, adds the same Lennard-Jones energy, with polar hydrogen
+    redistribution, as the calculator without a backend.
+    """
+    import scipy.io
+
+    if backend == "mace":
+        pytest.importorskip("mace")
+
+    atomic_numbers, charges_mm, xyz_qm, xyz_mm, *lj = _lj_system()
+    lj_sigma, lj_epsilon, qm_indices, idx_mm = lj
+
+    params = scipy.io.loadmat(dispersion_model[0], squeeze_me=True)
+    params = {k: v for k, v in params.items() if not k.startswith("__")}
+    params["polar_h_fold"] = 0.04
+    model = str(tmp_path / "fold.mat")
+    scipy.io.savemat(model, params)
+
+    args = (
+        atomic_numbers.tolist(),
+        charges_mm.tolist(),
+        xyz_qm.tolist(),
+        xyz_mm.tolist(),
+        LJ_CELL,
+        idx_mm.tolist(),
+    )
+    lj_kwargs = _lj_kwargs(model, lj_sigma, lj_epsilon, qm_indices)
+    no_lj_kwargs = {"model": model, "device": "cpu", "qm_indices": qm_indices}
+
+    results = {}
+    for name, kwargs in (("lj", lj_kwargs), ("no_lj", no_lj_kwargs)):
+        for b in (None, backend):
+            calculator = EMLECalculator(**{**kwargs, "backend": b})
+            if name == "lj":
+                calculator.set_polar_h_bonds([(6, 7)])
+            results[name, b] = calculator._sire_callback(*args)
+
+    # The backend adds the same in vacuo energy and forces with and without
+    # Lennard-Jones embedding.
+    for i in range(3):
+        with_lj = numpy.array(results["lj", backend][i]) - results["lj", None][i]
+        without_lj = (
+            numpy.array(results["no_lj", backend][i]) - results["no_lj", None][i]
+        )
+        assert numpy.allclose(with_lj, without_lj, rtol=1e-4, atol=1e-2)
+
+
 def test_lj_errors(dispersion_model):
     """
     Make sure that invalid Lennard-Jones options are caught.
@@ -486,9 +536,9 @@ def test_lj_errors(dispersion_model):
     with pytest.raises(ValueError, match="'lj_cutoff' requires 'dispersion_mode'"):
         EMLECalculator(backend=None, device="cpu", lj_cutoff=LJ_CUTOFF)
 
-    # The first backend is a Torch model.
-    with pytest.raises(ValueError, match="first backend is a Torch model"):
-        EMLECalculator(**{**kwargs, "backend": "torchani"})
+    # The joint EMLE-MACE model has no Lennard-Jones embedding.
+    with pytest.raises(ValueError, match="'emle-mace' backend"):
+        EMLECalculator(**{**kwargs, "backend": "emle-mace"})
 
     # Invalid parameters and indices of the QM region.
     with pytest.raises(ValueError, match="must have the same length"):

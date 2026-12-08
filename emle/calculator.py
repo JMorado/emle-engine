@@ -24,6 +24,7 @@ import ase.io as _ase_io
 import torch as _torch
 
 from .models import EMLE as _EMLE
+from .models.interactions import LennardJones as _LennardJones
 from .models._utils import _sanitize_alpha_mode, _sanitize_static_multipoles
 from ._backends._backend import _check_supported
 
@@ -371,15 +372,15 @@ class EMLECalculator:
                     dispersion parameters, 'qm_indices', 'lj_sigma',
                     'lj_epsilon' and 'lj_cutoff'. The energy is added to the
                     embedding energy. This is only available via the Sire
-                    interface and can't be used when the first backend is a
-                    Torch model, e.g. "torchani" or "mace". When
-                    interpolating, the MM end state uses the parameters of
-                    the QM atoms from 'lj_sigma' and 'lj_epsilon'. The MD
-                    engine must not compute the Lennard-Jones interaction
-                    between the QM and MM atoms itself. If the model has a
-                    'polar_h_fold' parameter, the bonds of the QM region
-                    are required, see set_polar_h_bonds.
-                    The QM region must consist of whole molecules.
+                    interface and can't be used with the "emle-mace"
+                    backend. When interpolating, the MM end state uses the
+                    parameters of the QM atoms from 'lj_sigma' and
+                    'lj_epsilon'. The MD engine must not compute the
+                    Lennard-Jones interaction between the QM and MM atoms
+                    itself. If the model has a 'polar_h_fold' parameter, the
+                    bonds of the QM region are required, see
+                    set_polar_h_bonds. The QM region must consist of whole
+                    molecules.
 
         lj_sigma: List, Tuple, numpy.ndarray, (N_ATOMS,)
             Lennard-Jones sigma for all atoms in the system, including those
@@ -905,10 +906,28 @@ class EMLECalculator:
         model_mults = declared["model_mults"]
         model_states = declared["model_states"]
 
+        # The joint EMLE-MACE model computes the embedding energy itself,
+        # without the Lennard-Jones energy.
+        if (
+            self._dispersion_mode is not None
+            and isinstance(self._backend, list)
+            and self._backend[0] == "emle-mace"
+        ):
+            msg = "'dispersion_mode' can't be used with the 'emle-mace' backend."
+            _logger.error(msg)
+            raise ValueError(msg)
+
         # Validate and create the backend(s).
         self._backends = []
         if self._backend is not None and not self._is_external_backend:
             for backend in self._backend:
+                # A Torch base backend computes the embedding energy itself,
+                # so it takes the options of the EMLE model. A delta-learning
+                # backend is evaluated without MM atoms.
+                emle_kwargs = None
+                if len(self._backends) == 0:
+                    emle_kwargs = emle_lj_kwargs
+
                 if backend == "torchani":
                     from .models import ANI2xEMLE as _ANI2xEMLE
 
@@ -920,6 +939,7 @@ class EMLECalculator:
                         qm_charge=self._qm_charge,
                         model_index=ani2x_model_index,
                         device=self._device,
+                        emle_kwargs=emle_kwargs,
                     )
 
                     # Convert to TorchScript.
@@ -941,6 +961,7 @@ class EMLECalculator:
                             qm_charge=self._qm_charge,
                             mace_model=mace_model,
                             device=self._device,
+                            emle_kwargs=emle_kwargs,
                         )
                     else:  # emle-mace
                         from .models import MACEEMLEJoint as _MACEEMLE
@@ -1062,21 +1083,6 @@ class EMLECalculator:
 
                 # Append the backend to the list.
                 self._backends.append(b)
-
-        # The Lennard-Jones energy can't be added to a Torch base backend,
-        # since this computes the embedding energy itself.
-        if (
-            self._dispersion_mode is not None
-            and len(self._backends) > 0
-            and isinstance(self._backends[0], _torch.nn.Module)
-        ):
-            msg = (
-                "'dispersion_mode' can't be used when the first backend is a "
-                f"Torch model ('{self._backend[0]}'). Use 'backend=None' or a "
-                "backend that isn't a Torch model."
-            )
-            _logger.error(msg)
-            raise ValueError(msg)
 
         # The Torch and external backends have no inputs.
         for b in self._backends:
@@ -1732,7 +1738,13 @@ class EMLECalculator:
             try:
                 with _torch.jit.optimized_execution(False):
                     E = base_model(
-                        atomic_numbers, charges_mm, xyz_qm, xyz_mm, cell, charge
+                        atomic_numbers,
+                        charges_mm,
+                        xyz_qm,
+                        xyz_mm,
+                        cell,
+                        charge,
+                        **lj_kwargs,
                     )
                     dE_dxyz_qm, dE_dxyz_mm, dE_dcharges_mm = _torch.autograd.grad(
                         E.sum(),
@@ -1746,8 +1758,10 @@ class EMLECalculator:
                     if dE_dxyz_mm is not None
                     else _np.zeros_like(xyz_mm.detach().cpu().numpy())
                 )
-                E_vac, E_static, E_induced = E.sum(axis=1).detach().cpu().numpy()
-                E_tot = E_vac + E_static + E_induced
+                # The in vacuo energy, then the embedding energy components.
+                E = E.sum(axis=1).detach().cpu().numpy()
+                E_vac = E[0]
+                E_tot = E.sum()
 
             except Exception as e:
                 msg = f"Failed to compute {model} energies and gradients: {e}"
@@ -1962,6 +1976,15 @@ class EMLECalculator:
         """
         try:
             self._emle.set_polar_h_bonds(bonds)
+
+            # A Torch base backend has its own EMLE model, which has already
+            # been converted to TorchScript.
+            if len(self._backends) > 0 and isinstance(
+                self._backends[0], _torch.nn.Module
+            ):
+                lj = self._backends[0]._emle._lj
+                if lj is not None:
+                    _LennardJones.set_polar_h_bonds(lj, bonds)
         except Exception as e:
             _logger.error(str(e))
             raise
