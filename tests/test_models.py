@@ -1998,6 +1998,7 @@ def test_emle_fused_ops(device, alpha_mode, method):
     expected = run(reference)
     result = run(model)
     for a, b in zip(result, expected):
+        assert torch.isfinite(b).all()
         assert torch.allclose(a, b, rtol=1e-10, atol=1e-12)
         assert torch.isfinite(a).all()
 
@@ -2280,6 +2281,51 @@ def test_isotropic_polarizabilities_thole():
     alpha_grad = base.get_isotropic_polarizabilities_thole(A_thole_grad, mask)
     (grad,) = torch.autograd.grad((alpha_grad ** (1.0 / 7.0)).sum(), A_thole_grad)
     assert torch.all(torch.isfinite(grad))
+
+
+def test_emle_base_static_methods_torchscript(tmp_path):
+    """
+    Test that a module that calls the static methods of the base model can be
+    converted to TorchScript. This runs in a new process, since it must not
+    depend on what has been compiled before.
+    """
+    import subprocess
+    import sys
+
+    code = """
+import torch
+from torch import Tensor
+from typing import Tuple
+from emle.models import EMLE
+
+
+class Module(torch.nn.Module):
+    def __init__(self, base):
+        super().__init__()
+        self._base = base
+
+    def forward(
+        self,
+        q_core: Tensor,
+        q_val: Tensor,
+        charges_mm: Tensor,
+        mesh_data: Tuple[Tensor, Tensor, Tensor, Tensor],
+        A_thole: Tensor,
+        s: Tensor,
+        mask: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        E_static = self._base.get_static_energy(q_core, q_val, charges_mm, mesh_data)
+        E_ind = self._base.get_induced_energy(A_thole, charges_mm, s, mesh_data, mask)
+        return E_static, E_ind
+
+
+torch.jit.script(Module(EMLE(device=torch.device("cpu"))._emle_base))
+"""
+    script = tmp_path / "script.py"
+    script.write_text(code)
+    result = subprocess.run([sys.executable, str(script)], capture_output=True)
+    assert result.returncode == 0, result.stderr.decode()
+
 
 def _lj_system(_dtype=torch.float64):
     """

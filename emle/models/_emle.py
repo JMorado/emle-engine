@@ -24,6 +24,7 @@ from ._utils import (
     _sanitize_alpha_mode,
     _warn_box_too_small,
 )
+from .interactions import Electrostatics as _Electrostatics
 
 
 class EMLE(_torch.nn.Module):
@@ -40,10 +41,6 @@ class EMLE(_torch.nn.Module):
 
     # Store the list of supported species.
     _species = [1, 6, 7, 8, 16]
-
-    # TorchScript constant, so that the fused operator branch of forward is
-    # only compiled when the operators are used.
-    __constants__ = ["_use_fused_ops"]
 
     # The properties are only available before the model is scripted.
     __jit_unused_properties__ = ["cutoff", "switch_width"]
@@ -336,6 +333,11 @@ class EMLE(_torch.nn.Module):
             species=params.get("species", self._species),
             device=device,
             dtype=dtype,
+        )
+
+        # Create the electrostatic interaction.
+        self._electrostatics = _Electrostatics(
+            method=self._method, use_fused_ops=self._use_fused_ops
         )
 
     @property
@@ -643,59 +645,25 @@ class EMLE(_torch.nn.Module):
         xyz_qm_bohr = self._xyz_qm * ANGSTROM_TO_BOHR
         xyz_mm_bohr = self._xyz_mm * ANGSTROM_TO_BOHR
 
-        # Compute the static energy.
+        # Use the MM charges of the QM atoms.
         if self._method == "mm":
             q_core = self._q_core_mm.expand(batch_size, -1)
             q_val = _torch.zeros_like(
                 q_core, dtype=self._charges_mm.dtype, device=self._device
             )
 
-        mask = (self._atomic_numbers > 0).unsqueeze(-1)
-
-        if self._method == "mechanical":
-            q_core = q_core + q_val
-            q_val = _torch.zeros_like(
-                q_core, dtype=self._charges_mm.dtype, device=self._device
-            )
-
-        if self._use_fused_ops:
-            if mu is None and theta is None:
-                # Static energy, induced fields and the field of the MM charges
-                # from one fused pass over the QM/MM pairs; the induced energy
-                # is -0.5 mu . F0, with mu = A_thole^-1 fields.
-                E_static, fields, F0 = _torch.ops.emle.electrostatics(
-                    xyz_qm_bohr,
-                    xyz_mm_bohr,
-                    self._charges_mm,
-                    s,
-                    q_core,
-                    q_val,
-                    self._atomic_numbers > 0,
-                )
-                if self._method == "electrostatic":
-                    mu_ind = self._emle_base._solve(
-                        A_thole, fields.reshape(batch_size, -1)
-                    )
-                    E_ind = -0.5 * _torch.sum(
-                        mu_ind * F0.reshape(batch_size, -1), dim=1
-                    )
-                else:
-                    E_ind = _torch.zeros_like(E_static)
-                return _torch.stack((E_static, E_ind), dim=0)
-
-        mesh_data = self._emle_base._get_mesh_data(xyz_qm_bohr, xyz_mm_bohr, s, mask)
-        E_static = self._emle_base.get_static_energy(
-            q_core, q_val, self._charges_mm, mesh_data, mu, theta
+        # Compute the static and induced energies.
+        E_static, E_ind = self._electrostatics(
+            xyz_qm_bohr,
+            xyz_mm_bohr,
+            self._charges_mm,
+            s,
+            q_core,
+            q_val,
+            A_thole,
+            self._atomic_numbers > 0,
+            mu,
+            theta,
         )
-
-        # Compute the induced energy.
-        if self._method == "electrostatic":
-            E_ind = self._emle_base.get_induced_energy(
-                A_thole, self._charges_mm, s, mesh_data, mask
-            )
-        else:
-            E_ind = _torch.zeros_like(
-                E_static, dtype=self._charges_mm.dtype, device=self._device
-            )
 
         return _torch.stack((E_static, E_ind), dim=0)

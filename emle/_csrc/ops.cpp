@@ -14,9 +14,9 @@
 // with d = x_m - x_n, r = |d|, R = 1 / (r + 1e-10), r' = 1 / R, T1 = -d R^3,
 // T0(r, s) = (1 - (1 + r / (2 s)) exp(-r / s)) / r and
 // f1(r, S) = 1 - (1 + x + x^2 / 2) exp(-x), x = r / S
-// (the same expressions as EMLEBase._get_mesh_data, get_static_energy and
-// _get_mu_ind). Pairs at zero distance are excluded. The (N, M) pair terms are
-// never stored.
+// (the same expressions as _get_mesh_data, _static_energy and _get_mu_ind in
+// emle/models/interactions/_electrostatics.py). Pairs at zero distance are
+// excluded. The (N, M) pair terms are never stored.
 //
 // emle::aev(species, xyz, ..., num_species) -> (B, N, n_aev) TorchANI-style AEVs (CUDA).
 #include <torch/extension.h>

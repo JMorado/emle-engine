@@ -726,3 +726,32 @@ def preprocess(
         charges_mm = charges_mm.squeeze(0)
 
     return xyz_qm, xyz_mm, charges_mm
+
+
+def _solve(A: _torch.Tensor, b: _torch.Tensor) -> _torch.Tensor:
+    """
+    Internal method to solve the linear systems A x = b.
+
+    On CUDA, the check for singular matrices is skipped: it copies an error
+    flag to the host on every call, which synchronises the device and
+    prevents capturing the model in a CUDA graph. A singular matrix then
+    gives non-finite results rather than an exception.
+
+    Parameters
+    ----------
+
+    A: torch.Tensor (N_BATCH, N, N)
+        The matrices.
+
+    b: torch.Tensor (N_BATCH, N)
+        The right-hand sides.
+
+    Returns
+    -------
+
+    result: torch.Tensor (N_BATCH, N)
+        The solutions.
+    """
+    if A.is_cuda:
+        return _torch.linalg.solve_ex(A, b)[0]
+    return _torch.linalg.solve(A, b)

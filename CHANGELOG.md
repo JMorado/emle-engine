@@ -8,6 +8,7 @@ Changelog
 * Fixed `ANI2xEMLE` giving wrong embedding energies for EMLE models whose AEVs don't use the 7 species of ANI2x, e.g. custom models trained on fewer elements. The ANI2x AEVs are now mapped to the feature layout of the model, and models that ANI2x AEVs can't represent are rejected. Standalone `EMLE` now also uses the `zid_map` of the model when computing AEVs [#136](https://github.com/chemle/emle-engine/pull/136).
 * Fix the Sire callback when there are no MM atoms and no backend, or a backend that isn't a Torch model.
 * Fix `EMLECalculator` when `qm_indices` is passed without `lambda_interpolate`.
+* Move the calculation of the static and induced energies from `EMLEBase` to the new `emle.models.interactions.Electrostatics` module. `EMLEBase.get_static_energy` and `EMLEBase.get_induced_energy` are kept. The private helpers of `EMLEBase` that they used, e.g. `_get_mesh_data` and `_get_T0_slater`, are now functions in `emle.models.interactions._electrostatics`, and `_solve` is in `emle.models._utils`. `EMLE` objects that were saved with `torch.save` by an earlier version can't be used any more and have to be created again from the model file. Saved TorchScript models are not affected.
 
 [2.2.1](https://github.com/chemle/emle-engine/compare/v2.2.0...v2.2.1) - Dec 2026
 -----------------------------------------------------------------------------

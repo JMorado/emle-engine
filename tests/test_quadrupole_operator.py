@@ -1,9 +1,10 @@
-"""Tests for the static atomic-quadrupole operator in EMLEBase."""
+"""Tests for the static atomic-quadrupole operator."""
 
 import numpy as np
 import torch
 
-from emle.models._emle_base import EMLEBase
+from emle.models.interactions import Electrostatics
+from emle.models.interactions._electrostatics import _get_mesh_data
 
 
 def _static_energy(xyz_qm, xyz_mm, q, charges_mm, mu=None, theta=None):
@@ -12,11 +13,11 @@ def _static_energy(xyz_qm, xyz_mm, q, charges_mm, mu=None, theta=None):
     def t(x):
         return None if x is None else torch.tensor(x)[None]
 
-    mesh = EMLEBase._get_mesh_data(
+    mesh = _get_mesh_data(
         t(xyz_qm), t(xyz_mm), torch.ones(1, A, dtype=torch.float64),
         torch.ones(1, A, 1, dtype=torch.bool),
     )
-    return EMLEBase.get_static_energy(
+    return Electrostatics.get_static_energy(
         t(q), torch.zeros(1, A, dtype=torch.float64), t(charges_mm), mesh,
         t(mu), t(theta),
     ).item()

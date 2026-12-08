@@ -15,6 +15,7 @@ import torch as _torch
 from ._units import _HARTREE_TO_KCAL_MOL, _ANGSTROM_TO_BOHR
 from ._utils import pad_to_max as _pad_to_max
 from .models import MACEEMLEJoint as _MACEEMLEJoint
+from .models.interactions._electrostatics import _get_mesh_data, _get_mu_ind
 
 
 class EMLEAnalyzer:
@@ -201,7 +202,7 @@ class EMLEAnalyzer:
             self.mu_vac = self.mu_vac + _torch.sum(self.mu, dim=1)
 
         mask = (self.atomic_numbers > 0).unsqueeze(-1)
-        mesh_data = emle_base._get_mesh_data(qm_xyz_bohr, pc_xyz_bohr, self.s, mask)
+        mesh_data = _get_mesh_data(qm_xyz_bohr, pc_xyz_bohr, self.s, mask)
         self.e_static = (
             emle_base.get_static_energy(
                 self.q_core, self.q_val, self.pc_charges, mesh_data
@@ -233,9 +234,7 @@ class EMLEAnalyzer:
             )
             * _HARTREE_TO_KCAL_MOL
         )
-        mu_ind = EMLEBase._get_mu_ind(
-            self.A_thole, mesh_data, self.pc_charges, self.s, mask
-        )
+        mu_ind = _get_mu_ind(self.A_thole, mesh_data, self.pc_charges, self.s, mask)
         self.mu_induced = _torch.sum(mu_ind, dim=1)
 
         if parser:

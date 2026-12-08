@@ -17,7 +17,8 @@ from typing import Tuple, Optional
 
 import torchani as _torchani
 
-from ._utils import _sanitize_alpha_mode
+from ._utils import _sanitize_alpha_mode, _solve
+from .interactions._electrostatics import _induced_energy, _static_energy
 
 
 class EMLEBase(_torch.nn.Module):
@@ -815,7 +816,7 @@ class EMLEBase(_torch.nn.Module):
         """
         A = self._get_A_QEq(r_data, s, mask)
         b = _torch.hstack([-chi, q_total.unsqueeze(1)])
-        return EMLEBase._solve(A, b)[:, :-1]
+        return _solve(A, b)[:, :-1]
 
     def _get_A_QEq(self, r_data: Tuple[Tensor, Tensor, Tensor], s, mask):
         """
@@ -1024,7 +1025,8 @@ class EMLEBase(_torch.nn.Module):
         charges_mm: torch.Tensor (N_BATCH, N_MM_ATOMS,)
             MM charges.
 
-        mesh_data: mesh_data object (output of self._get_mesh_data)
+        mesh_data: mesh_data object (output of
+            emle.models.interactions._electrostatics._get_mesh_data)
             Mesh data object.
 
         mu: Optional[torch.Tensor] (N_BATCH, N_QM_ATOMS, 3)
@@ -1039,19 +1041,7 @@ class EMLEBase(_torch.nn.Module):
         result: torch.Tensor (N_BATCH,)
             Static electrostatic energy.
         """
-
-        vpot_q_core = EMLEBase._get_vpot_q(q_core, mesh_data[0])
-        vpot_q_val = EMLEBase._get_vpot_q(q_val, mesh_data[1])
-        vpot_static = vpot_q_core + vpot_q_val
-        if mu is not None:
-            vpot_mu = EMLEBase._get_vpot_mu(mu, mesh_data[2])
-            vpot_static = vpot_static + vpot_mu
-        if theta is not None:
-            vpot_theta = EMLEBase._get_vpot_theta(
-                theta, mesh_data[0], mesh_data[2], mesh_data[3]
-            )
-            vpot_static = vpot_static + vpot_theta
-        return _torch.sum(vpot_static * charges_mm, dim=1)
+        return _static_energy(q_core, q_val, charges_mm, mesh_data, mu, theta)
 
     @staticmethod
     def get_induced_energy(
@@ -1076,7 +1066,8 @@ class EMLEBase(_torch.nn.Module):
         s: torch.Tensor (N_BATCH, MAX_QM_ATOMS,)
             MBIS valence shell widths.
 
-        mesh_data: mesh_data object (output of self._get_mesh_data)
+        mesh_data: mesh_data object (output of
+            emle.models.interactions._electrostatics._get_mesh_data)
             Mesh data object.
 
         mask: torch.Tensor (N_BATCH, MAX_QM_ATOMS)
@@ -1088,9 +1079,7 @@ class EMLEBase(_torch.nn.Module):
         result: torch.Tensor (N_BATCH,)
             Induced electrostatic energy.
         """
-        mu_ind = EMLEBase._get_mu_ind(A_thole, mesh_data, charges_mm, s, mask)
-        vpot_ind = EMLEBase._get_vpot_mu(mu_ind, mesh_data[2])
-        return _torch.sum(vpot_ind * charges_mm, dim=1) * 0.5
+        return _induced_energy(A_thole, charges_mm, s, mesh_data, mask)
 
     @staticmethod
     def get_isotropic_polarizabilities_thole(
@@ -1125,7 +1114,7 @@ class EMLEBase(_torch.nn.Module):
         # axis, rather than computing the full inverse of A_thole.
         fields = _torch.eye(3, dtype=A_thole.dtype, device=A_thole.device)
         fields = fields.repeat(n_atoms, 1).expand(n_batch, -1, -1)
-        mu = EMLEBase._solve(A_thole, fields).reshape(n_batch, n_atoms, 3, 3)
+        mu = _solve(A_thole, fields).reshape(n_batch, n_atoms, 3, 3)
 
         alpha = _torch.diagonal(mu, dim1=2, dim2=3).sum(dim=-1) / 3.0
 
@@ -1135,253 +1124,3 @@ class EMLEBase(_torch.nn.Module):
             alpha = _torch.where(mask, alpha, _torch.zeros_like(alpha))
 
         return alpha
-
-    @staticmethod
-    def _get_mu_ind(
-        A: Tensor,
-        mesh_data: Tuple[Tensor, Tensor, Tensor, Tensor],
-        q: Tensor,
-        s: Tensor,
-        mask: Tensor,
-    ) -> Tensor:
-        """
-        Internal method, calculates induced atomic dipoles
-        (Eq. 20 in 10.1021/acs.jctc.2c00914)
-
-        Parameters
-        ----------
-
-        A: torch.Tensor (N_BATCH, MAX_QM_ATOMS * 3, MAX_QM_ATOMS * 3)
-            The A matrix for induced dipoles prediction.
-
-        mesh_data: mesh_data object (output of self._get_mesh_data)
-
-        q: torch.Tensor (N_BATCH, MAX_MM_ATOMS,)
-            MM point charges.
-
-        s: torch.Tensor (N_BATCH, N_QM_ATOMS,)
-            MBIS valence shell widths.
-
-        q_val: torch.Tensor (N_BATCH, N_QM_ATOMS,)
-            MBIS valence charges.
-
-        mask: torch.Tensor (N_BATCH, N_QM_ATOMS)
-            Mask for padded coordinates.
-
-        Returns
-        -------
-
-        result: torch.Tensor (N_BATCH, MAX_QM_ATOMS, 3)
-            Array of induced dipoles
-        """
-
-        # Padding atoms get unit distances and widths to keep gradients finite.
-        r = _torch.where(mask, mesh_data[3], 1.0)
-        s = _torch.where(mask, s.unsqueeze(2), 1.0)
-        f1 = _torch.where(mask, EMLEBase._get_f1_slater(r, s * 2.0), 0.0)
-        # Combine the scalar weights first, so the (N_BATCH, N_QM_ATOMS,
-        # N_MM_ATOMS, 3) T1 tensor is only multiplied once.
-        w = f1 * q.unsqueeze(1)
-        fields = _torch.sum(mesh_data[2] * w.unsqueeze(-1), dim=2).reshape(len(s), -1)
-
-        mu_ind = EMLEBase._solve(A, fields)
-        return mu_ind.reshape((mu_ind.shape[0], -1, 3))
-
-    @staticmethod
-    def _solve(A: Tensor, b: Tensor) -> Tensor:
-        """
-        Internal method to solve the linear systems A x = b.
-
-        On CUDA, the check for singular matrices is skipped: it copies an error
-        flag to the host on every call, which synchronises the device and
-        prevents capturing the model in a CUDA graph. A singular matrix then
-        gives non-finite results rather than an exception.
-
-        Parameters
-        ----------
-
-        A: torch.Tensor (N_BATCH, N, N)
-            The matrices.
-
-        b: torch.Tensor (N_BATCH, N)
-            The right-hand sides.
-
-        Returns
-        -------
-
-        result: torch.Tensor (N_BATCH, N)
-            The solutions.
-        """
-        if A.is_cuda:
-            return _torch.linalg.solve_ex(A, b)[0]
-        return _torch.linalg.solve(A, b)
-
-    @staticmethod
-    def _get_vpot_q(q, T0):
-        """
-        Internal method to calculate the electrostatic potential.
-
-        Parameters
-        ----------
-
-        q: torch.Tensor (N_BATCH, MAX_QM_ATOMS,)
-            QM charges (q_core or q_val).
-
-        T0: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-            T0 tensor for QM atoms over MM atom positions.
-
-        Returns
-        -------
-
-        result: torch.Tensor (N_BATCH, MAX_MM_ATOMS)
-            Electrostatic potential over MM atoms.
-        """
-        return _torch.sum(T0 * q.unsqueeze(2), dim=1)
-
-    @staticmethod
-    def _get_vpot_mu(mu: Tensor, T1: Tensor) -> Tensor:
-        """
-        Internal method to calculate the electrostatic potential generated
-        by atomic dipoles.
-
-        Parameters
-        ----------
-
-        mu: torch.Tensor (N_BATCH, MAX_QM_ATOMS, 3)
-            Atomic dipoles.
-
-        T1: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS, 3)
-            T1 tensor for QM atoms over MM atom positions.
-
-        Returns
-        -------
-
-        result: torch.Tensor (N_BATCH, MAX_MM_ATOMS)
-            Electrostatic potential over MM atoms.
-        """
-        return -_torch.sum(T1 * mu.unsqueeze(2), dim=(1, 3))
-
-    @staticmethod
-    def _get_vpot_theta(theta: Tensor, r_inv: Tensor, T1: Tensor, r: Tensor) -> Tensor:
-        """
-        Internal method to calculate the electrostatic potential generated
-        by atomic quadrupoles.
-
-        The potential at an MM site from a Cartesian quadrupole theta at
-        displacement rr is theta_ab (3 rr_a rr_b - r^2 delta_ab) / (2 r^5).
-        Since T1 = -rr / r^3, rr_a rr_b / r^5 = r T1_a T1_b.
-
-        Parameters
-        ----------
-
-        theta: torch.Tensor (N_BATCH, MAX_QM_ATOMS, 3, 3)
-            Atomic quadrupoles (symmetric, traceless).
-
-        r_inv: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-            Inverse distances, zero for excluded pairs.
-
-        T1: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS, 3)
-            T1 tensor, zero for excluded pairs.
-
-        r: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-            Distances.
-
-        Returns
-        -------
-
-        result: torch.Tensor (N_BATCH, MAX_MM_ATOMS)
-            Electrostatic potential over MM atoms.
-        """
-        return 1.5 * _torch.einsum(
-            "ijab,ijka,ijkb,ijk->ik", theta, T1, T1, r
-        ) - 0.5 * _torch.einsum("ijaa,ijk->ik", theta, r_inv**3)
-
-    @staticmethod
-    def _get_mesh_data(
-        xyz: Tensor,
-        xyz_mesh: Tensor,
-        s: Tensor,
-        mask: Tensor,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-        """
-        Internal method, calculates mesh_data object.
-
-        Parameters
-        ----------
-
-        xyz: torch.Tensor (N_BATCH, MAX_QM_ATOMS, 3)
-            Atomic positions.
-
-        xyz_mesh: torch.Tensor (N_BATCH, MAX_MM_ATOMS, 3)
-            MM positions.
-
-        s: torch.Tensor (N_BATCH, MAX_QM_ATOMS,)
-            MBIS valence widths.
-
-        mask: torch.Tensor (N_BATCH, MAX_QM_ATOMS)
-            Mask for padded coordinates.
-
-        Returns
-        -------
-
-        result: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-            The inverse distances, the Slater T0 tensor, the T1 tensor and the
-            distances. Pairs at zero distance are excluded.
-        """
-        rr = xyz_mesh.unsqueeze(1) - xyz.unsqueeze(2)
-        r2 = (rr * rr).sum(-1)
-
-        # Exclude padded QM atoms, and MM atoms on top of a QM atom, using unit
-        # distances for them so that the gradients stay finite.
-        pair = mask & (r2 > 0.0)
-        r = _torch.where(pair, r2, 1.0).sqrt()
-        r_inv = _torch.where(pair, 1.0 / (r + 1e-10), 0.0)
-        s = _torch.where(mask, s.unsqueeze(2), 1.0)
-        T0_slater = _torch.where(pair, EMLEBase._get_T0_slater(r, s), 0.0)
-        T1 = rr * (-(r_inv**3)).unsqueeze(-1)
-
-        return r_inv, T0_slater, T1, r
-
-    @staticmethod
-    def _get_f1_slater(r: Tensor, s: Tensor) -> Tensor:
-        """
-        Internal method, calculates damping factors for Slater densities.
-
-        Parameters
-        ----------
-
-        r: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-            Distances from QM to MM atoms.
-
-        s: torch.Tensor (N_BATCH, MAX_QM_ATOMS,)
-            MBIS valence widths.
-
-        Returns
-        -------
-
-        result: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-        """
-        # Closed form of T0_slater(r, s) * r - exp(-r / s) / s * (0.5 + r / (2 * s)) * r
-        x = r / s
-        return 1 - (1 + x * (1 + 0.5 * x)) * _torch.exp(-x)
-
-    @staticmethod
-    def _get_T0_slater(r: Tensor, s: Tensor) -> Tensor:
-        """
-        Internal method, calculates T0 tensor for Slater densities.
-
-        Parameters
-        ----------
-
-        r: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-            Distances from QM to MM atoms.
-
-        s: torch.Tensor (N_BATCH, MAX_QM_ATOMS,)
-            MBIS valence widths.
-
-        Returns
-        -------
-
-        results: torch.Tensor (N_BATCH, MAX_QM_ATOMS, MAX_MM_ATOMS)
-        """
-        return (1 - (1 + r / (s * 2)) * _torch.exp(-r / s)) / r
