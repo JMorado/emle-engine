@@ -45,6 +45,47 @@ def test_sire_callback_no_mm_atoms(backend):
     assert result[2] == []
 
 
+def test_sire_callback_undamped_induced_field():
+    """
+    Make sure that the calculator passes 'damp_induced_field' to the EMLE
+    model, also to that of a Torch base backend, and that the undamped field
+    can't be used with the "emle-mace" backend.
+    """
+    from emle.models import EMLE
+
+    atomic_numbers = numpy.load("tests/input/atomic_numbers.npy")
+    charges_mm = numpy.load("tests/input/charges_mm.npy")
+    xyz_qm = numpy.load("tests/input/xyz_qm.npy")
+    xyz_mm = numpy.load("tests/input/xyz_mm.npy")
+    args = [x.tolist() for x in (atomic_numbers, charges_mm, xyz_qm, xyz_mm)]
+
+    results = [
+        EMLECalculator(backend=backend, device="cpu", **kwargs)._sire_callback(*args)
+        for backend in (None, "torchani")
+        for kwargs in ({}, {"damp_induced_field": False})
+    ]
+
+    # The energy in kJ/mol changes by the difference of the induced energies.
+    inputs = (
+        torch.tensor(atomic_numbers, dtype=torch.int64),
+        torch.tensor(charges_mm, dtype=torch.float32),
+        torch.tensor(xyz_qm, dtype=torch.float32),
+        torch.tensor(xyz_mm, dtype=torch.float32),
+    )
+    device = torch.device("cpu")
+    E_damped = EMLE(device=device)(*inputs)
+    E_undamped = EMLE(device=device, damp_induced_field=False)(*inputs)
+    delta = (E_undamped[1] - E_damped[1]).item() * HARTREE_TO_KJ_MOL
+    assert abs(delta) > 0.1
+    assert results[1][0] - results[0][0] == pytest.approx(delta, abs=5e-3)
+    # The total energy with the backend includes the in vacuo energy, which is
+    # large compared with the resolution of single precision.
+    assert results[3][0] - results[2][0] == pytest.approx(delta, abs=0.1)
+
+    with pytest.raises(ValueError, match="'emle-mace' backend"):
+        EMLECalculator(backend="emle-mace", device="cpu", damp_induced_field=False)
+
+
 @pytest.mark.parametrize("lambda_value", [None, 0.5])
 def test_sire_callback_no_mm_atoms_after_mm_atoms(lambda_value):
     """

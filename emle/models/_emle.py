@@ -69,6 +69,7 @@ class EMLE(_torch.nn.Module):
         lj_switch_distance=None,
         lj_correction_sigma=None,
         lj_correction_epsilon=None,
+        damp_induced_field=True,
     ):
         """
         Constructor.
@@ -212,6 +213,15 @@ class EMLE(_torch.nn.Module):
         lj_correction_epsilon: List[float], Tuple[float], numpy.ndarray, torch.Tensor
             Lennard-Jones epsilon, in Hartree, of all MM atoms of the system,
             i.e. excluding the QM region.
+
+        damp_induced_field: bool
+            Whether the field of the MM charges that induces the dipoles of
+            the QM atoms is damped with the Slater factor of the valence
+            densities (Eq. 20 in 10.1021/acs.jctc.2c00914). If False, the
+            field of the bare point charges is used, which is needed for
+            models that were parametrised with an undamped field. This only
+            affects the induced energy of the "electrostatic" method and must
+            be True when 'use_fused_ops' is True.
         """
 
         # Call the base class constructor.
@@ -464,7 +474,9 @@ class EMLE(_torch.nn.Module):
 
         # Create the electrostatic interaction.
         self._electrostatics = _Electrostatics(
-            method=self._method, use_fused_ops=self._use_fused_ops
+            method=self._method,
+            use_fused_ops=self._use_fused_ops,
+            damp_induced_field=damp_induced_field,
         )
 
         # Create the Lennard-Jones interaction, which works in atomic units.

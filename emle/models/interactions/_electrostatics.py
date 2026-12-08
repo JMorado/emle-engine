@@ -24,11 +24,14 @@ class Electrostatics(_torch.nn.Module):
     QM atoms, for example as predicted by EMLEBase.
     """
 
-    # TorchScript constant, so that the fused operator branch of forward is
-    # only compiled when the operators are used.
-    __constants__ = ["_use_fused_ops"]
+    # TorchScript constants, so that the fused operator branch of forward is
+    # only compiled when the operators are used, and the damping of the
+    # induced field is resolved when the module is compiled.
+    __constants__ = ["_use_fused_ops", "_damp_induced_field"]
 
-    def __init__(self, method="electrostatic", use_fused_ops=False):
+    def __init__(
+        self, method="electrostatic", use_fused_ops=False, damp_induced_field=True
+    ):
         """
         Constructor.
 
@@ -45,6 +48,14 @@ class Electrostatics(_torch.nn.Module):
 
         use_fused_ops: bool
             Whether to use the fused C++/CUDA operators (see emle._ops).
+
+        damp_induced_field: bool
+            Whether the field of the MM charges that induces the dipoles of
+            the QM atoms is damped with the Slater factor of the valence
+            densities (Eq. 20 in 10.1021/acs.jctc.2c00914). If False, the
+            field of the bare point charges is used, which is needed for
+            models that were parametrised with an undamped field. This must
+            be True when 'use_fused_ops' is True.
         """
 
         # Call the base class constructor.
@@ -60,6 +71,13 @@ class Electrostatics(_torch.nn.Module):
 
         if not isinstance(use_fused_ops, bool):
             raise TypeError("'use_fused_ops' must be of type 'bool'")
+        if not isinstance(damp_induced_field, bool):
+            raise TypeError("'damp_induced_field' must be of type 'bool'")
+        if use_fused_ops and not damp_induced_field:
+            raise ValueError(
+                "'damp_induced_field' must be True when 'use_fused_ops' is True"
+            )
+        self._damp_induced_field = damp_induced_field
         if use_fused_ops:
             from ..._ops import load_ops
 
@@ -162,7 +180,7 @@ class Electrostatics(_torch.nn.Module):
         # Compute the induced energy.
         if self._method == "electrostatic":
             E_ind = Electrostatics.get_induced_energy(
-                A_thole, charges_mm, s, mesh_data, mask
+                A_thole, charges_mm, s, mesh_data, mask, self._damp_induced_field
             )
         else:
             E_ind = _torch.zeros_like(
@@ -219,6 +237,7 @@ class Electrostatics(_torch.nn.Module):
         s: Tensor,
         mesh_data: Tuple[Tensor, Tensor, Tensor, Tensor],
         mask: Tensor,
+        damp_induced_field: bool = True,
     ) -> Tensor:
         """
         Calculate the induced electrostatic energy.
@@ -241,13 +260,19 @@ class Electrostatics(_torch.nn.Module):
         mask: torch.Tensor (N_BATCH, MAX_QM_ATOMS)
             Mask for padded coordinates.
 
+        damp_induced_field: bool
+            Whether the field of the MM charges that induces the dipoles is
+            damped with the Slater factor.
+
         Returns
         -------
 
         result: torch.Tensor (N_BATCH,)
             Induced electrostatic energy.
         """
-        return _induced_energy(A_thole, charges_mm, s, mesh_data, mask)
+        return _induced_energy(
+            A_thole, charges_mm, s, mesh_data, mask, damp_induced_field
+        )
 
 
 # The functions below are not static methods of Electrostatics, since they are
@@ -283,9 +308,10 @@ def _induced_energy(
     s: Tensor,
     mesh_data: Tuple[Tensor, Tensor, Tensor, Tensor],
     mask: Tensor,
+    damp_induced_field: bool = True,
 ) -> Tensor:
     """See Electrostatics.get_induced_energy."""
-    mu_ind = _get_mu_ind(A_thole, mesh_data, charges_mm, s, mask)
+    mu_ind = _get_mu_ind(A_thole, mesh_data, charges_mm, s, mask, damp_induced_field)
     vpot_ind = _get_vpot_mu(mu_ind, mesh_data[2])
     return _torch.sum(vpot_ind * charges_mm, dim=1) * 0.5
 
@@ -296,6 +322,7 @@ def _get_mu_ind(
     q: Tensor,
     s: Tensor,
     mask: Tensor,
+    damp_induced_field: bool = True,
 ) -> Tensor:
     """
     Internal method, calculates induced atomic dipoles
@@ -321,16 +348,23 @@ def _get_mu_ind(
     mask: torch.Tensor (N_BATCH, N_QM_ATOMS)
         Mask for padded coordinates.
 
+    damp_induced_field: bool
+        Whether the field of the MM charges is damped with the Slater
+        factor.
+
     Returns
     -------
 
     result: torch.Tensor (N_BATCH, MAX_QM_ATOMS, 3)
         Array of induced dipoles
     """
-    # Padding atoms get unit distances and widths to keep gradients finite.
-    r = _torch.where(mask, mesh_data[3], 1.0)
-    s = _torch.where(mask, s.unsqueeze(2), 1.0)
-    f1 = _torch.where(mask, _get_f1_slater(r, s * 2.0), 0.0)
+    if damp_induced_field:
+        # Padding atoms get unit distances and widths to keep gradients finite.
+        r = _torch.where(mask, mesh_data[3], 1.0)
+        s = _torch.where(mask, s.unsqueeze(2), 1.0)
+        f1 = _torch.where(mask, _get_f1_slater(r, s * 2.0), 0.0)
+    else:
+        f1 = mask.to(mesh_data[0].dtype).expand_as(mesh_data[0])
     # Combine the scalar weights first, so the (N_BATCH, N_QM_ATOMS,
     # N_MM_ATOMS, 3) T1 tensor is only multiplied once.
     w = f1 * q.unsqueeze(1)

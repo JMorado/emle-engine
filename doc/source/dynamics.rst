@@ -579,3 +579,11 @@ When performing end-state correction simulations, the Lennard-Jones energy is
 interpolated together with the other terms. The MM end state uses the
 parameters of the QM atoms from ``lj_sigma`` and ``lj_epsilon``, and the EMLE
 end state those predicted by the model.
+
+The dipoles of the QM atoms are induced by the field of the MM charges, which
+by default is damped with the Slater factor of the valence densities. Models
+that were parametrised with the field of the bare point charges must be used
+with the ``damp_induced_field=False`` option of the ``EMLECalculator``,
+otherwise their induced energies differ from those they were fitted to. Like
+the Lennard-Jones options, this has no ``emle-server`` option, isn't written
+to the settings file and can't be used with the ``emle-mace`` backend.

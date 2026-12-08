@@ -10,6 +10,7 @@ Changelog
 * Fix `EMLECalculator` when `qm_indices` is passed without `lambda_interpolate`.
 * Add Lennard-Jones embedding, enabled with the `dispersion_mode="lj"` option of `EMLE` and, via the Sire interface, of `EMLECalculator`. The Lennard-Jones parameters of the QM atoms are derived from the dispersion coefficients and polarizabilities predicted by the EMLE model. The dispersion model is trained with the new `c6` option of `EMLETrainer`.
 * Move the calculation of the static and induced energies from `EMLEBase` to the new `emle.models.interactions.Electrostatics` module. `EMLEBase.get_static_energy` and `EMLEBase.get_induced_energy` are kept. The private helpers of `EMLEBase` that they used, e.g. `_get_mesh_data` and `_get_T0_slater`, are now functions in `emle.models.interactions._electrostatics`, and `_solve` is in `emle.models._utils`. `EMLE` objects that were saved with `torch.save` by an earlier version can't be used any more and have to be created again from the model file. Saved TorchScript models are not affected.
+* Add a `damp_induced_field` option to `EMLE` and `EMLECalculator`, for models that were parametrised with an undamped field of the MM charges.
 
 [2.2.1](https://github.com/chemle/emle-engine/compare/v2.2.0...v2.2.1) - Dec 2026
 -----------------------------------------------------------------------------

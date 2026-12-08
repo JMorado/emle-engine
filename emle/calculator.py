@@ -110,6 +110,7 @@ class EMLECalculator:
         lj_cutoff=None,
         lj_switch_distance=None,
         lj_long_range_correction=True,
+        damp_induced_field=True,
     ):
         """
         Constructor
@@ -412,6 +413,16 @@ class EMLECalculator:
             passed to the calculator. The Sire interface always passes one,
             also for a system that isn't periodic, so this must be set to
             False for such a system.
+
+        damp_induced_field: bool
+            Whether the field of the MM charges that induces the dipoles of
+            the QM atoms is damped with the Slater factor of the valence
+            densities (Eq. 20 in 10.1021/acs.jctc.2c00914). If False, the
+            field of the bare point charges is used, which is needed for
+            models that were parametrised with an undamped field. This only
+            affects the induced energy of the "electrostatic" method. False
+            can't be used with the "emle-mace" backend. This option is not
+            written to the settings file, see 'save_settings'.
         """
 
         # Validate input.
@@ -611,6 +622,13 @@ class EMLECalculator:
             _logger.error(msg)
             raise TypeError(msg)
 
+        # Validate the damping of the induced field.
+        if not isinstance(damp_induced_field, bool):
+            msg = "'damp_induced_field' must be of type 'bool'"
+            _logger.error(msg)
+            raise TypeError(msg)
+        self._damp_induced_field = damp_induced_field
+
         # Keyword arguments for the EMLE models. These are empty unless the
         # Lennard-Jones interaction is used.
         emle_lj_kwargs = {}
@@ -715,6 +733,7 @@ class EMLECalculator:
             mm_charges=self._mm_charges,
             qm_charge=self._qm_charge,
             device=self._device,
+            damp_induced_field=self._damp_induced_field,
             **emle_lj_kwargs,
         )
 
@@ -907,15 +926,20 @@ class EMLECalculator:
         model_states = declared["model_states"]
 
         # The joint EMLE-MACE model computes the embedding energy itself,
-        # without the Lennard-Jones energy.
-        if (
-            self._dispersion_mode is not None
-            and isinstance(self._backend, list)
-            and self._backend[0] == "emle-mace"
-        ):
-            msg = "'dispersion_mode' can't be used with the 'emle-mace' backend."
-            _logger.error(msg)
-            raise ValueError(msg)
+        # without the Lennard-Jones energy and with a damped induced field.
+        if isinstance(self._backend, list) and self._backend[0] == "emle-mace":
+            options = []
+            if self._dispersion_mode is not None:
+                options.append("'dispersion_mode'")
+            if not self._damp_induced_field:
+                options.append("'damp_induced_field=False'")
+            if len(options) > 0:
+                msg = (
+                    f"{' and '.join(options)} can't be used with the "
+                    "'emle-mace' backend."
+                )
+                _logger.error(msg)
+                raise ValueError(msg)
 
         # Validate and create the backend(s).
         self._backends = []
@@ -926,7 +950,10 @@ class EMLECalculator:
                 # backend is evaluated without MM atoms.
                 emle_kwargs = None
                 if len(self._backends) == 0:
-                    emle_kwargs = emle_lj_kwargs
+                    emle_kwargs = dict(
+                        damp_induced_field=self._damp_induced_field,
+                        **emle_lj_kwargs,
+                    )
 
                 if backend == "torchani":
                     from .models import ANI2xEMLE as _ANI2xEMLE

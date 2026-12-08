@@ -2283,6 +2283,61 @@ def test_isotropic_polarizabilities_thole():
     assert torch.all(torch.isfinite(grad))
 
 
+def test_electrostatics_undamped_induced_field():
+    """
+    Check that with damp_induced_field=False the induced dipoles respond to
+    the field of the bare MM charges, that the default is the damped field,
+    and that the option is rejected with the fused operators.
+    """
+    from emle.models.interactions import Electrostatics
+
+    atomic_numbers, xyz_qm = _padded_qm_batch()
+    xyz_mm = numpy.load("tests/input/xyz_mm.npy")
+    q_mm = numpy.load("tests/input/charges_mm.npy")
+    xyz_mm = torch.tensor(numpy.stack([xyz_mm, xyz_mm]), dtype=torch.float64)
+    charges_mm = torch.tensor(numpy.stack([q_mm, 0.9 * q_mm]), dtype=torch.float64)
+    inputs = (atomic_numbers, charges_mm, xyz_qm, xyz_mm)
+    mask = atomic_numbers > 0
+
+    kwargs = {"device": torch.device("cpu"), "dtype": torch.float64}
+    model = EMLE(**kwargs)
+    model_undamped = EMLE(damp_induced_field=False, **kwargs)
+
+    # The field is damped by default, and only the induced energy depends on
+    # the option.
+    E = model(*inputs)
+    assert torch.equal(EMLE(damp_induced_field=True, **kwargs)(*inputs), E)
+    E_undamped = model_undamped(*inputs)
+    assert torch.equal(E_undamped[0], E[0])
+    assert not torch.allclose(E_undamped[1], E[1], rtol=1e-2, atol=0.0)
+
+    # Induced energy: -0.5 mu_ind . F, with F the field of the MM charges at
+    # the QM atoms and mu_ind the response to the same field.
+    _, _, _, A_thole = model._emle_base(
+        atomic_numbers, xyz_qm, torch.zeros(2, dtype=torch.float64)
+    )
+    ANGSTROM_TO_BOHR = 1.8897261258369282
+    rr = ((xyz_mm.unsqueeze(1) - xyz_qm.unsqueeze(2)) * ANGSTROM_TO_BOHR).numpy()
+    r = numpy.linalg.norm(rr, axis=-1) + 1e-10
+    w = mask.unsqueeze(-1).double().numpy()
+    Q = charges_mm.unsqueeze(1).numpy()
+    F = numpy.sum(-(w * Q / r**3)[..., None] * rr, axis=2).reshape(2, -1)
+    mu_ind = numpy.linalg.solve(A_thole.detach().numpy(), F[..., None])[..., 0]
+    E_ref = torch.tensor(-0.5 * numpy.sum(mu_ind * F, axis=1))
+    assert torch.all(E_undamped[1] < 0)
+    assert torch.allclose(E_undamped[1], E_ref, rtol=1e-12, atol=0.0)
+
+    # Make sure the model can be converted to TorchScript.
+    assert torch.equal(torch.jit.script(model_undamped)(*inputs), E_undamped)
+
+    # Invalid options are rejected. The fused operators always damp the
+    # field.
+    with pytest.raises(TypeError):
+        EMLE(damp_induced_field=1, **kwargs)
+    with pytest.raises(ValueError, match="damp_induced_field"):
+        Electrostatics(use_fused_ops=True, damp_induced_field=False)
+
+
 def test_emle_base_static_methods_torchscript(tmp_path):
     """
     Test that a module that calls the static methods of the base model can be
